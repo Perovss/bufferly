@@ -66,7 +66,7 @@ autres fenêtres.
 - **Interface multilingue** : anglais (par défaut), russe, espagnol, allemand,
   français et chinois simplifié. Au premier lancement, l'application détecte la
   langue à partir de la locale du système et vous demande de la confirmer ; la
-  langue peut être changée à tout moment dans **Affichage → Langue de
+  langue peut être changée à tout moment dans **Paramètres → Langue de
   l'interface**.
 
 ## Démarrage rapide
@@ -142,7 +142,7 @@ lancement et, pour les tags, dans la GitHub Release.
 - sur macOS, les deux archives contiennent un `.app`.
 
 Les lignes longues passent à la ligne selon la largeur de la fenêtre dans tous
-les onglets ; le retour à la ligne peut être désactivé dans **Affichage → Retour
+les onglets ; le retour à la ligne peut être désactivé dans **Paramètres → Retour
 à la ligne** et le réglage est mémorisé entre les lancements.
 
 Le binaire Linux cible glibc 2.35+ (Ubuntu 22.04 ou plus récent) — une exigence
@@ -332,7 +332,7 @@ L'interface est traduite en anglais, russe, espagnol, allemand, français et
 chinois simplifié. L'anglais est la langue par défaut. Au premier lancement,
 Bufferly détecte la langue à partir de la locale du système et demande s'il faut
 la conserver ; la réponse est enregistrée dans `notes.json` sous la clé
-`language`. Vous pouvez changer la langue à tout moment dans **Affichage →
+`language`. Vous pouvez changer la langue à tout moment dans **Paramètres →
 Langue de l'interface** ; l'application propose de redémarrer pour que la
 nouvelle langue soit appliquée partout.
 

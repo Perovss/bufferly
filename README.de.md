@@ -68,7 +68,7 @@ anderen Fenstern bleiben.
 - **Mehrsprachige Oberfläche**: Englisch (Standard), Russisch, Spanisch, Deutsch,
   Französisch und vereinfachtes Chinesisch. Beim ersten Start erkennt die App
   die Sprache anhand der Systemsprache und bittet um Bestätigung; die Sprache
-  lässt sich jederzeit unter **Anzeigen → Oberflächensprache** ändern.
+  lässt sich jederzeit unter **Einstellungen → Oberflächensprache** ändern.
 
 ## Schnellstart
 
@@ -142,7 +142,7 @@ bei Tags im GitHub Release.
 - unter macOS enthalten beide Archive eine `.app`.
 
 Lange Zeilen werden in allen Registerkarten an die Fensterbreite umbrochen; der
-Umbruch lässt sich unter **Anzeigen → Zeilenumbruch** deaktivieren, und die
+Umbruch lässt sich unter **Einstellungen → Zeilenumbruch** deaktivieren, und die
 Einstellung wird zwischen den Sitzungen gespeichert.
 
 Die Linux-Binärdatei setzt glibc 2.35+ voraus (Ubuntu 22.04 oder neuer) — eine
@@ -334,7 +334,7 @@ Die Oberfläche ist in Englisch, Russisch, Spanisch, Deutsch, Französisch und
 vereinfachtes Chinesisch übersetzt. Englisch ist der Standard. Beim ersten Start
 erkennt Bufferly die Sprache anhand der Systemsprache und fragt, ob sie beibehalten
 werden soll; die Antwort wird in `notes.json` unter dem Schlüssel `language`
-gespeichert. Die Sprache lässt sich jederzeit unter **Anzeigen →
+gespeichert. Die Sprache lässt sich jederzeit unter **Einstellungen →
 Oberflächensprache** ändern; die App bietet einen Neustart an, damit die neue
 Sprache überall angewendet wird.
 

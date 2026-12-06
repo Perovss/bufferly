@@ -55,7 +55,7 @@ automatically and the window can stay on top of other windows.
 - **Multilingual interface**: English (default), Russian, Spanish, German,
   French and Simplified Chinese. On first launch the app detects the language
   from your system locale and asks you to confirm it; the language can be
-  changed at any time in **View → Interface language**.
+  changed at any time in **Settings → Interface language**.
 
 ## Quick start
 
@@ -128,7 +128,7 @@ Release.
 - on macOS both archives contain a `.app`.
 
 Long lines wrap to the window width in all tabs; wrapping can be disabled in
-**View → Word wrap** and the setting is remembered between runs.
+**Settings → Word wrap** and the setting is remembered between runs.
 
 The Linux binary targets glibc 2.35+ (Ubuntu 22.04 or newer) — a requirement of
 PySide6 itself. The macOS build in CI is Apple Silicon (`arm64`); for Intel,
@@ -304,7 +304,7 @@ The interface is translated into English, Russian, Spanish, German, French and
 Simplified Chinese. English is the default. On first launch Bufferly detects
 the language from the system locale and asks whether to keep it; the answer is
 saved in `notes.json` under the `language` key. You can change the language at
-any time in **View → Interface language**; the app offers to restart so the new
+any time in **Settings → Interface language**; the app offers to restart so the new
 language is applied everywhere.
 
 Translation catalogs live in `i18n.py`. English source strings are the keys, so

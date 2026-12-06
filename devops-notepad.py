@@ -2310,13 +2310,11 @@ class DevopsNotepad(QMainWindow):
 
         view_menu = menu_bar.addMenu(tr('View'))
         view_menu.addAction(self.preview_action)
-        view_menu.addAction(self.keep_action)
         self.wrap_action = QAction(tr('Word wrap'), self)
         self.wrap_action.setCheckable(True)
         self.wrap_action.setChecked(self.word_wrap)
         self.wrap_action.setToolTip(tr('Wrap long lines to the window width'))
         self.wrap_action.toggled.connect(self.on_word_wrap_toggled)
-        view_menu.addAction(self.wrap_action)
         self.image_split_action = QAction(tr('Text + screenshot'), self)
         self.image_split_action.setCheckable(True)
         self.image_split_action.setToolTip(tr('Split screen: note and screenshot'))
@@ -2331,8 +2329,9 @@ class DevopsNotepad(QMainWindow):
         move_pane_action = QAction(tr('Move to other pane'), self)
         move_pane_action.triggered.connect(self.on_move_to_other_pane)
         view_menu.addAction(move_pane_action)
-        view_menu.addSeparator()
-        theme_menu = view_menu.addMenu(tr('Theme'))
+
+        settings_menu = menu_bar.addMenu(tr('Settings'))
+        theme_menu = settings_menu.addMenu(tr('Theme'))
         self.theme_group = QActionGroup(self)
         self.theme_group.setExclusive(True)
         self.theme_actions = {}
@@ -2350,7 +2349,7 @@ class DevopsNotepad(QMainWindow):
             self.theme_group.addAction(action)
             theme_menu.addAction(action)
             self.theme_actions[theme_id] = action
-        language_menu = view_menu.addMenu(tr('Interface language'))
+        language_menu = settings_menu.addMenu(tr('Interface language'))
         self.language_group = QActionGroup(self)
         self.language_group.setExclusive(True)
         for code, _native, _english in LANGUAGES:
@@ -2362,23 +2361,44 @@ class DevopsNotepad(QMainWindow):
             )
             self.language_group.addAction(action)
             language_menu.addAction(action)
-        view_menu.addSeparator()
+        opacity_menu = settings_menu.addMenu(tr('Background opacity'))
+        self.opacity_group = QActionGroup(self)
+        self.opacity_group.setExclusive(True)
+        self.opacity_actions = {}
+        for value in range(100, MIN_OPACITY - 1, -10):
+            action = QAction(f"{value}%", self)
+            action.setCheckable(True)
+            action.setChecked(value == self.opacity_value)
+            action.triggered.connect(
+                lambda _checked=False, v=value: self.on_opacity_preset(v)
+            )
+            self.opacity_group.addAction(action)
+            opacity_menu.addAction(action)
+            self.opacity_actions[value] = action
+        settings_menu.addSeparator()
         bigger_action = QAction(tr('Increase font'), self)
         bigger_action.setShortcuts(
             [QKeySequence("Ctrl++"), QKeySequence("Ctrl+=")]
         )
         bigger_action.triggered.connect(lambda: self.apply_font_size(self.font_size + 1))
-        view_menu.addAction(bigger_action)
+        settings_menu.addAction(bigger_action)
         smaller_action = QAction(tr('Decrease font'), self)
         smaller_action.setShortcut(QKeySequence("Ctrl+-"))
         smaller_action.triggered.connect(lambda: self.apply_font_size(self.font_size - 1))
-        view_menu.addAction(smaller_action)
+        settings_menu.addAction(smaller_action)
         reset_zoom_action = QAction(tr('Reset font size'), self)
         reset_zoom_action.setShortcut(QKeySequence("Ctrl+0"))
         reset_zoom_action.triggered.connect(
             lambda: self.apply_font_size(DEFAULT_FONT_SIZE)
         )
-        view_menu.addAction(reset_zoom_action)
+        settings_menu.addAction(reset_zoom_action)
+        settings_menu.addSeparator()
+        settings_menu.addAction(self.wrap_action)
+        settings_menu.addAction(self.keep_action)
+        settings_menu.addSeparator()
+        config_action = QAction(tr('Open config folder'), self)
+        config_action.triggered.connect(self.on_open_config_dir)
+        settings_menu.addAction(config_action)
 
         markdown_menu = menu_bar.addMenu("Markdown")
         markdown_menu.addAction(self.preview_action)
@@ -2391,9 +2411,6 @@ class DevopsNotepad(QMainWindow):
         shortcuts_action.setShortcut(QKeySequence("F1"))
         shortcuts_action.triggered.connect(self.on_shortcuts)
         help_menu.addAction(shortcuts_action)
-        config_action = QAction(tr('Open config folder'), self)
-        config_action.triggered.connect(self.on_open_config_dir)
-        help_menu.addAction(config_action)
         help_menu.addSeparator()
         donate_action = QAction(tr('Support the project'), self)
         donate_action.triggered.connect(self.on_donate)
@@ -2516,6 +2533,8 @@ class DevopsNotepad(QMainWindow):
     def on_opacity_changed(self, value):
         self.opacity_value = self._clamp(int(value), MIN_OPACITY, 100)
         self.apply_opacity()
+        for preset, action in getattr(self, "opacity_actions", {}).items():
+            action.setChecked(preset == self.opacity_value)
         if self.updating_ui:
             return
         self.status_left.setText(
@@ -2525,6 +2544,12 @@ class DevopsNotepad(QMainWindow):
             )
         )
         self.schedule_save()
+
+    def on_opacity_preset(self, value):
+        if self.opacity_slider.value() == value:
+            self.on_opacity_changed(value)
+        else:
+            self.opacity_slider.setValue(value)
 
     def apply_opacity(self):
         """Repaint the background for the current opacity without touching the text."""

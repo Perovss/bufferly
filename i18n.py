@@ -348,6 +348,8 @@ RU = {
     'Text and images (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;All files (*)':
         'Текст и изображения (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;Все файлы (*)',
     'Text': 'Текст',
+    'Settings': 'Настройки',
+    'Background opacity': 'Прозрачность фона',
 }
 
 ES = {
@@ -578,6 +580,8 @@ ES = {
     'Text and images (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;All files (*)':
         'Texto e imágenes (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;Todos los archivos (*)',
     'Text': 'Texto',
+    'Settings': 'Ajustes',
+    'Background opacity': 'Opacidad del fondo',
 }
 
 DE = {
@@ -664,7 +668,7 @@ DE = {
     'Split screen: two different buffers side by side':
         'Geteilte Ansicht: zwei verschiedene Puffer nebeneinander',
     'Move to other pane': 'In die andere Leiste verschieben',
-    'Theme': 'Theme',
+    'Theme': 'Design',
     'Interface language': 'Oberflächensprache',
     'Increase font': 'Schrift vergrößern',
     'Decrease font': 'Schrift verkleinern',
@@ -722,7 +726,7 @@ DE = {
     'Empty document': 'Leeres Dokument',
     'Name:': 'Name:',
     'Language:': 'Sprache:',
-    'Theme:': 'Theme:',
+    'Theme:': 'Design:',
     'Font:': 'Schrift:',
     'Opacity:': 'Transparenz:',
     'Find:': 'Suchen:',
@@ -808,6 +812,8 @@ DE = {
     'Text and images (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;All files (*)':
         'Text und Bilder (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;Alle Dateien (*)',
     'Text': 'Text',
+    'Settings': 'Einstellungen',
+    'Background opacity': 'Hintergrundtransparenz',
 }
 
 FR = {
@@ -1044,6 +1050,8 @@ FR = {
     'Text and images (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;All files (*)':
         'Texte et images (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;Tous les fichiers (*)',
     'Text': 'Texte',
+    'Settings': 'Paramètres',
+    'Background opacity': 'Opacité du fond',
 }
 
 ZH = {
@@ -1263,6 +1271,8 @@ ZH = {
     'Text and images (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;All files (*)':
         '文本和图片 (*.txt *.md *.markdown *.yaml *.yml *.json *.sh *.bash *.zsh *.py *.xml *.sql *.toml *.ini *.cfg *.conf *.tf *.tfvars *.hcl *.ps1 *.psm1 *.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log *.png *.jpg *.jpeg *.bmp *.gif *.webp);;所有文件 (*)',
     'Text': '文本',
+    'Settings': '设置',
+    'Background opacity': '背景不透明度',
 }
 
 CATALOGS = {

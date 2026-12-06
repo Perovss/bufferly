@@ -232,13 +232,42 @@ def test_saved_state_language(window, notepad):
     assert notepad.saved_state_language() is None
 
 
+def test_settings_menu_contains_preferences(window):
+    menus = {
+        action.text(): action.menu()
+        for action in window.menuBar().actions()
+        if action.menu() is not None
+    }
+    assert "Settings" in menus
+    labels = [action.text() for action in menus["Settings"].actions() if action.text()]
+    for label in (
+        "Theme",
+        "Interface language",
+        "Background opacity",
+        "Increase font",
+        "Decrease font",
+        "Reset font size",
+        "Word wrap",
+        "Always on top",
+        "Open config folder",
+    ):
+        assert label in labels, label
+    view_labels = [action.text() for action in menus["View"].actions() if action.text()]
+    assert "Theme" not in view_labels
+    assert "Interface language" not in view_labels
+
+    window.on_opacity_preset(70)
+    assert window.opacity_value == 70
+    assert window.opacity_actions[70].isChecked()
+
+
 def test_i18n_catalogs_complete():
     import i18n
 
     catalogs = {"ru": i18n.RU, "es": i18n.ES, "de": i18n.DE,
                 "fr": i18n.FR, "zh": i18n.ZH}
     keys = set(i18n.RU)
-    assert len(keys) == 202
+    assert len(keys) == 204
     # The source strings are English, not Russian.
     assert not any("\u0400" <= char <= "\u04ff" for key in keys for char in key)
     for code, catalog in catalogs.items():
