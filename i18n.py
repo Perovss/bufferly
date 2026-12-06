@@ -350,6 +350,7 @@ RU = {
     'Text': 'Текст',
     'Settings': 'Настройки',
     'Background opacity': 'Прозрачность фона',
+    'All files': 'Все файлы',
 }
 
 ES = {
@@ -582,6 +583,7 @@ ES = {
     'Text': 'Texto',
     'Settings': 'Ajustes',
     'Background opacity': 'Opacidad del fondo',
+    'All files': 'Todos los archivos',
 }
 
 DE = {
@@ -814,6 +816,7 @@ DE = {
     'Text': 'Text',
     'Settings': 'Einstellungen',
     'Background opacity': 'Hintergrundtransparenz',
+    'All files': 'Alle Dateien',
 }
 
 FR = {
@@ -1052,6 +1055,7 @@ FR = {
     'Text': 'Texte',
     'Settings': 'Paramètres',
     'Background opacity': 'Opacité du fond',
+    'All files': 'Tous les fichiers',
 }
 
 ZH = {
@@ -1273,6 +1277,7 @@ ZH = {
     'Text': '文本',
     'Settings': '设置',
     'Background opacity': '背景不透明度',
+    'All files': '所有文件',
 }
 
 CATALOGS = {

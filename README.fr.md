@@ -34,9 +34,10 @@ autres fenêtres.
   citations, liens, code et lignes horizontales.
 - Enregistrement automatique 0,7 s après la saisie et à la fermeture de la
   fenêtre.
-- Bouton **Toujours au-dessus** — la fenêtre se comporte comme un pense-bête.
-- Curseur d'**opacité de l'arrière-plan** (30–100 %) : l'arrière-plan devient
-  translucide tandis que le texte reste opaque et net. Le réglage est mémorisé.
+- Option **Toujours au-dessus** — la fenêtre se comporte comme un pense-bête.
+- Préréglages d'**opacité de l'arrière-plan** (30–100 %) dans **Paramètres** :
+  l'arrière-plan devient translucide tandis que le texte reste opaque et net. Le
+  réglage est mémorisé.
 - Collez du texte et des images du presse-papiers directement dans une note
   (`Ctrl+V` ; `Ctrl+Shift+V` force une image).
 - Copiez tout l'onglet courant dans le presse-papiers.
@@ -48,6 +49,8 @@ autres fenêtres.
   et faites glisser des fichiers dans la fenêtre : le texte s'ouvre dans un
   nouvel onglet avec la coloration syntaxique selon l'extension, une image est
   ajoutée comme capture d'écran.
+- Lors de l'enregistrement, l'extension est choisie selon le langage du tampon ;
+  vous pouvez la remplacer par n'importe quelle autre dans la boîte de dialogue.
 - **Rouvrez un onglet fermé** (`Ctrl+Shift+T`) et fermez les onglets avec le
   bouton central de la souris.
 - La position du curseur, le défilement, la capture d'écran sélectionnée, les
@@ -212,7 +215,7 @@ renommage. Le bouton central de la souris ferme un onglet. Un clic droit sur un
 onglet ouvre un menu : renommer, couleur, déplacer vers l'autre volet, fermer.
 
 Le thème, la taille de police et l'opacité de l'arrière-plan se configurent
-dans la barre supérieure et sont mémorisés à la fermeture.
+dans **Paramètres** et sont mémorisés à la fermeture.
 
 ## Rechercher et remplacer
 

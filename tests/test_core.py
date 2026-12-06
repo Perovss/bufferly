@@ -48,6 +48,36 @@ def test_language_for_path(notepad):
     assert notepad.language_for_path("unknown.zzz") is None
 
 
+def test_save_extension_and_filters(notepad):
+    assert notepad.save_extension_for_language("yaml") == ".yaml"
+    assert notepad.save_extension_for_language("python") == ".py"
+    assert notepad.save_extension_for_language("") == ".txt"
+    assert notepad.save_extension_for_language(None) == ".txt"
+
+    filters, selected = notepad.save_filters(".json")
+    assert selected.startswith("JSON (")
+    assert notepad.filter_extension(selected, filters) == ".json"
+    assert notepad.filter_extension("All files (*)", filters) is None
+    assert filters.endswith("(*)")
+
+
+def test_save_as_uses_detected_extension(window, notepad, tmp_path, monkeypatch):
+    note = window.current_note()
+    note["editor"].setPlainText("a: 1\nb: 2\n")
+    captured = {}
+
+    def fake_dialog(_parent, _title, name, filters, selected):
+        captured.update(name=name, filters=filters, selected=selected)
+        return str(tmp_path / name), selected
+
+    monkeypatch.setattr(notepad.QFileDialog, "getSaveFileName", fake_dialog)
+    window.on_save_as()
+
+    assert captured["name"].endswith(".yaml")
+    saved = tmp_path / captured["name"]
+    assert saved.read_text(encoding="utf-8") == "a: 1\nb: 2\n"
+
+
 def test_detect_language(notepad):
     assert notepad.detect_language('{"a": 1}') == "json"
     assert notepad.detect_language("def main():\n    pass\n") == "python"
@@ -267,7 +297,7 @@ def test_i18n_catalogs_complete():
     catalogs = {"ru": i18n.RU, "es": i18n.ES, "de": i18n.DE,
                 "fr": i18n.FR, "zh": i18n.ZH}
     keys = set(i18n.RU)
-    assert len(keys) == 204
+    assert len(keys) == 205
     # The source strings are English, not Russian.
     assert not any("\u0400" <= char <= "\u04ff" for key in keys for char in key)
     for code, catalog in catalogs.items():

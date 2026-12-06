@@ -28,9 +28,10 @@ automatically and the window can stay on top of other windows.
 - **Quick Markdown formatting**: bold, italic, headings, lists, quotes, links,
   code and horizontal rules.
 - Autosave 0.7 s after typing and when the window closes.
-- **Always on top** button — the window behaves like a sticky note.
-- **Background opacity** slider (30–100%): the background becomes translucent
-  while the text stays opaque and crisp. The setting is remembered.
+- **Always on top** option — the window behaves like a sticky note.
+- **Background opacity** presets (30–100%) in **Settings**: the background
+  becomes translucent while the text stays opaque and crisp. The setting is
+  remembered.
 - Paste text and images from the clipboard directly into a note (`Ctrl+V`;
   `Ctrl+Shift+V` forces an image).
 - Copy the whole current tab to the clipboard.
@@ -40,6 +41,8 @@ automatically and the window can stay on top of other windows.
 - **Open and save regular files** (`Ctrl+O`, `Ctrl+Shift+S`) and drag files into
   the window: text opens in a new tab with syntax highlighting by extension,
   an image is added as a screenshot.
+- When saving, the extension is chosen from the buffer's language; you can
+  change it to any other in the dialog.
 - **Reopen a closed tab** (`Ctrl+Shift+T`) and close tabs with the middle mouse button.
 - Cursor position, scroll position, selected screenshot, pane sizes and the
   maximized state are restored between runs.
@@ -195,7 +198,7 @@ Double-clicking a tab name also focuses the rename field. The middle mouse
 button closes a tab. Right-clicking a tab opens a menu: rename, color, move to
 the other pane, close.
 
-Theme, font size and background opacity are configured in the top bar and
+Theme, font size and background opacity are configured in **Settings** and
 remembered on exit.
 
 ## Search and replace

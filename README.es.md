@@ -35,10 +35,10 @@ ventanas.
 - **Formato rápido de Markdown**: negrita, cursiva, encabezados, listas, citas,
   enlaces, código y líneas horizontales.
 - Guardado automático 0,7 s después de escribir y al cerrar la ventana.
-- Botón **Siempre visible** — la ventana se comporta como una nota adhesiva.
-- Control deslizante de **opacidad del fondo** (30–100 %): el fondo se vuelve
-  translúcido mientras el texto permanece opaco y nítido. La configuración se
-  recuerda.
+- Opción **Siempre visible** — la ventana se comporta como una nota adhesiva.
+- Preajustes de **opacidad del fondo** (30–100 %) en **Ajustes**: el fondo se
+  vuelve translúcido mientras el texto permanece opaco y nítido. La configuración
+  se recuerda.
 - Pega texto e imágenes del portapapeles directamente en una nota (`Ctrl+V`;
   `Ctrl+Shift+V` fuerza una imagen).
 - Copia toda la pestaña actual al portapapeles.
@@ -49,6 +49,8 @@ ventanas.
 - **Abrir y guardar archivos normales** (`Ctrl+O`, `Ctrl+Shift+S`) y arrastrar
   archivos a la ventana: el texto se abre en una nueva pestaña con resaltado de
   sintaxis según la extensión, y una imagen se añade como captura de pantalla.
+- Al guardar, la extensión se elige según el idioma del búfer; puedes cambiarla
+  por cualquier otra en el diálogo.
 - **Reabrir una pestaña cerrada** (`Ctrl+Shift+T`) y cerrar pestañas con el botón
   central del ratón.
 - La posición del cursor, la posición de desplazamiento, la captura
@@ -211,8 +213,8 @@ Hacer doble clic en el nombre de una pestaña también enfoca el campo de renomb
 El botón central del ratón cierra una pestaña. Hacer clic derecho en una pestaña
 abre un menú: renombrar, color, mover a la otra zona, cerrar.
 
-El tema, el tamaño de la fuente y la opacidad del fondo se configuran en la barra
-superior y se recuerdan al salir.
+El tema, el tamaño de la fuente y la opacidad del fondo se configuran en
+**Ajustes** y se recuerdan al salir.
 
 ## Buscar y reemplazar
 

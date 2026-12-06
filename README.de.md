@@ -35,11 +35,11 @@ anderen Fenstern bleiben.
 - **Schnelle Markdown-Formatierung**: Fett, Kursiv, Überschriften, Listen,
   Zitate, Links, Code und horizontale Linien.
 - Automatisches Speichern 0,7 s nach dem Tippen und beim Schließen des Fensters.
-- Schaltfläche **Immer im Vordergrund** — das Fenster verhält sich wie ein
+- Option **Immer im Vordergrund** — das Fenster verhält sich wie ein
   Haftnotizzettel.
-- Schieberegler für die **Hintergrunddeckkraft** (30–100 %): Der Hintergrund wird
-  durchscheinend, während der Text undurchsichtig und scharf bleibt. Die
-  Einstellung wird gespeichert.
+- Voreinstellungen für die **Hintergrunddeckkraft** (30–100 %) unter
+  **Einstellungen**: Der Hintergrund wird durchscheinend, während der Text
+  undurchsichtig und scharf bleibt. Die Einstellung wird gespeichert.
 - Text und Bilder direkt aus der Zwischenablage in eine Notiz einfügen (`Ctrl+V`;
   `Ctrl+Shift+V` erzwingt ein Bild).
 - Die gesamte aktuelle Registerkarte in die Zwischenablage kopieren.
@@ -50,6 +50,8 @@ anderen Fenstern bleiben.
 - **Normale Dateien öffnen und speichern** (`Ctrl+O`, `Ctrl+Shift+S`) und Dateien
   ins Fenster ziehen: Text öffnet sich in einer neuen Registerkarte mit
   Syntaxhervorhebung nach Dateiendung, ein Bild wird als Screenshot hinzugefügt.
+- Beim Speichern wird die Dateiendung aus der Sprache des Puffers gewählt; im
+  Dialog lässt sie sich auf eine beliebige andere ändern.
 - **Eine geschlossene Registerkarte erneut öffnen** (`Ctrl+Shift+T`) und
   Registerkarten mit der mittleren Maustaste schließen.
 - Cursorposition, Scrollposition, ausgewählter Screenshot, Bereichsgrößen und der
@@ -213,7 +215,7 @@ Umbenennungsfeld. Die mittlere Maustaste schließt eine Registerkarte. Ein
 Rechtsklick auf eine Registerkarte öffnet ein Menü: umbenennen, Farbe, in den
 anderen Bereich verschieben, schließen.
 
-Theme, Schriftgröße und Hintergrunddeckkraft werden in der oberen Leiste
+Design, Schriftgröße und Hintergrunddeckkraft werden unter **Einstellungen**
 eingestellt und beim Beenden gespeichert.
 
 ## Suchen und Ersetzen

@@ -77,7 +77,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
-    QSlider,
     QSpinBox,
     QSplitter,
     QTabBar,
@@ -109,9 +108,9 @@ LEGACY_APP_DIR_NAMES = ("andrometaculasters",)
 APP_VERSION = "2.2.20"
 # Where the "Support the project" item leads. Details and payment info are in DONATE.md.
 DONATION_URL = (
-    "https://github.com/Perovss/andrometaculasters/blob/main/DONATE.md"
+    "https://github.com/Perovss/bufferly/blob/main/DONATE.md"
 )
-PROJECT_URL = "https://github.com/Perovss/andrometaculasters"
+PROJECT_URL = "https://github.com/Perovss/bufferly"
 AUTOSAVE_DELAY_MS = 700
 DETECT_DELAY_MS = 1500
 PREVIEW_DELAY_MS = 300
@@ -220,6 +219,80 @@ TEXT_FILE_FILTER = (
     '*.js *.mjs *.cjs *.ts *.tsx *.go *.cs *.mk *.log '
     '*.png *.jpg *.jpeg *.bmp *.gif *.webp);;All files (*)'
 )
+
+# Save-as types: (label, file patterns, default extension).
+SAVE_FILE_TYPES = [
+    ("Text", "*.txt", ".txt"),
+    ("Markdown", "*.md *.markdown", ".md"),
+    ("YAML", "*.yaml *.yml", ".yaml"),
+    ("JSON", "*.json", ".json"),
+    ("Shell", "*.sh *.bash *.zsh", ".sh"),
+    ("Python", "*.py", ".py"),
+    ("XML", "*.xml", ".xml"),
+    ("SQL", "*.sql", ".sql"),
+    ("TOML", "*.toml", ".toml"),
+    ("INI", "*.ini *.cfg", ".ini"),
+    ("Dockerfile", "*.dockerfile", ".dockerfile"),
+    ("Terraform / HCL", "*.tf *.tfvars *.hcl", ".tf"),
+    ("PowerShell", "*.ps1 *.psm1", ".ps1"),
+    ("Nginx", "*.conf", ".conf"),
+    ("Makefile", "*.mk", ".mk"),
+    ("JavaScript", "*.js *.mjs *.cjs", ".js"),
+    ("TypeScript", "*.ts *.tsx", ".ts"),
+    ("Go", "*.go", ".go"),
+    ("C#", "*.cs", ".cs"),
+]
+DEFAULT_SAVE_EXTENSION = ".txt"
+LANGUAGE_SAVE_EXTENSIONS = {
+    "yaml": ".yaml",
+    "json": ".json",
+    "sh": ".sh",
+    "python": ".py",
+    "xml": ".xml",
+    "sql": ".sql",
+    "toml": ".toml",
+    "ini": ".ini",
+    "markdown": ".md",
+    "docker": ".dockerfile",
+    "terraform": ".tf",
+    "powershell": ".ps1",
+    "nginx": ".conf",
+    "make": ".mk",
+    "javascript": ".js",
+    "typescript": ".ts",
+    "go": ".go",
+    "csharp": ".cs",
+}
+
+
+def save_extension_for_language(language):
+    """Default file extension for a syntax-highlighting language."""
+    return LANGUAGE_SAVE_EXTENSIONS.get(language or "", DEFAULT_SAVE_EXTENSION)
+
+
+def save_filters(default_extension):
+    """File-dialog filters and the filter to preselect for the extension."""
+    filters = []
+    selected = ""
+    for label, patterns, extension in SAVE_FILE_TYPES:
+        item = f"{tr(label)} ({patterns})"
+        filters.append(item)
+        if extension == default_extension:
+            selected = item
+    filters.append(f"{tr('All files')} (*)")
+    return ";;".join(filters), selected or filters[0]
+
+
+def filter_extension(selected_filter, filters):
+    """Extension for the chosen filter, or None for "All files"."""
+    options = filters.split(";;")
+    try:
+        index = options.index(selected_filter)
+    except ValueError:
+        return None
+    if index < len(SAVE_FILE_TYPES):
+        return SAVE_FILE_TYPES[index][2]
+    return None
 
 TAB_COLORS = [
     "#4a90e2",  # blue
@@ -457,6 +530,10 @@ def app_stylesheet(p, alpha=1.0):
     QPushButton:hover, QToolButton:hover {{ background-color: {p['border']}; }}
     QPushButton:pressed, QToolButton:pressed {{ background-color: {p['accent']}; color: #ffffff; }}
     QPushButton:checked, QToolButton:checked {{ background-color: {p['accent']}; color: #ffffff; }}
+    QLineEdit QToolButton {{
+        background: transparent; border: none; padding: 0;
+        margin: 0; min-width: 0; min-height: 0;
+    }}
     QTabWidget::pane {{ border: 1px solid {p['border']}; top: -1px; }}
     QTabBar {{ background: transparent; }}
     QTabBar::close-button {{ background: transparent; image: none; }}
@@ -521,6 +598,10 @@ def app_stylesheet(p, alpha=1.0):
     QPushButton:hover, QToolButton:hover {{ background-color: {border}; }}
     QPushButton:pressed, QToolButton:pressed {{ background-color: {p['accent']}; color: #ffffff; }}
     QPushButton:checked, QToolButton:checked {{ background-color: {p['accent']}; color: #ffffff; }}
+    QLineEdit QToolButton {{
+        background: transparent; border: none; padding: 0;
+        margin: 0; min-width: 0; min-height: 0;
+    }}
     QTabWidget::pane {{ border: 1px solid {p['border']}; top: -1px; }}
     QTabBar {{ background: transparent; }}
     QTabBar::close-button {{ background: transparent; image: none; }}
@@ -1742,10 +1823,9 @@ class DevopsNotepad(QMainWindow):
         row1.addWidget(self.md_button)
         row1.addWidget(self._tool_button(self.preview_action))
         row1.addStretch(1)
-        row1.addWidget(self._tool_button(self.keep_action))
         top_layout.addLayout(row1)
 
-        # --- second row: title, language, theme, font -----------------------
+        # --- second row: title and language ---------------------------------
         row2 = QHBoxLayout()
         row2.setSpacing(6)
         row2.addWidget(QLabel(tr('Name:')))
@@ -1765,15 +1845,6 @@ class DevopsNotepad(QMainWindow):
         self.lang_combo.currentIndexChanged.connect(self.on_language_changed)
         row2.addWidget(self.lang_combo)
 
-        row2.addWidget(QLabel(tr('Theme:')))
-        self.theme_combo = QComboBox()
-        self.theme_combo.setToolTip(tr('App theme'))
-        self.theme_combo.addItem(tr('System'), "system")
-        self.theme_combo.addItem(tr('Light'), "light")
-        self.theme_combo.addItem(tr('Dark'), "dark")
-        self.theme_combo.currentIndexChanged.connect(self.on_theme_changed)
-        row2.addWidget(self.theme_combo)
-
         row2.addWidget(QLabel(tr('Font:')))
         self.font_spin = QSpinBox()
         self.font_spin.setRange(MIN_FONT_SIZE, MAX_FONT_SIZE)
@@ -1781,17 +1852,6 @@ class DevopsNotepad(QMainWindow):
         self.font_spin.setToolTip(tr('Editor font size (Ctrl+wheel, Ctrl+±)'))
         self.font_spin.valueChanged.connect(self.on_font_changed)
         row2.addWidget(self.font_spin)
-
-        row2.addWidget(QLabel(tr('Opacity:')))
-        self.opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.opacity_slider.setRange(MIN_OPACITY, 100)
-        self.opacity_slider.setValue(self.opacity_value)
-        self.opacity_slider.setFixedWidth(105)
-        self.opacity_slider.setToolTip(
-            tr('Background opacity: 30–100% (text stays opaque)')
-        )
-        self.opacity_slider.valueChanged.connect(self.on_opacity_changed)
-        row2.addWidget(self.opacity_slider)
 
         top_layout.addLayout(row2)
         outer.addWidget(top)
@@ -2466,9 +2526,6 @@ class DevopsNotepad(QMainWindow):
         return system_prefers_dark()
 
     def sync_theme_ui(self):
-        index = self.theme_combo.findData(self.theme)
-        if index >= 0:
-            self.theme_combo.setCurrentIndex(index)
         for theme_id, action in self.theme_actions.items():
             action.setChecked(theme_id == self.theme)
 
@@ -2501,12 +2558,6 @@ class DevopsNotepad(QMainWindow):
             self.updating_ui = False
         if save:
             self.schedule_save()
-
-    def on_theme_changed(self, _index):
-        if self.updating_ui:
-            return
-        theme = self.theme_combo.currentData()
-        self.apply_theme(theme)
 
     def on_font_changed(self, value):
         if self.updating_ui:
@@ -2546,10 +2597,7 @@ class DevopsNotepad(QMainWindow):
         self.schedule_save()
 
     def on_opacity_preset(self, value):
-        if self.opacity_slider.value() == value:
-            self.on_opacity_changed(value)
-        else:
-            self.opacity_slider.setValue(value)
+        self.on_opacity_changed(value)
 
     def apply_opacity(self):
         """Repaint the background for the current opacity without touching the text."""
@@ -3130,26 +3178,25 @@ class DevopsNotepad(QMainWindow):
         note = self.current_note()
         if note is None:
             return
+        content = note["editor"].toPlainText()
+        language = note.get("language") or detect_language(content)
+        extension = save_extension_for_language(language)
         safe_title = re.sub(r"[\\/:*?\"<>|]+", "_", note.get("title") or tr('Buffer'))
-        filters = (
-            tr('Text (*.txt);;Markdown (*.md);;YAML (*.yaml);;JSON (*.json);;All files (*)')
-        )
+        filters, selected = save_filters(extension)
         path, selected = QFileDialog.getSaveFileName(
-            self, tr('Save to file'), safe_title, filters
+            self,
+            tr('Save to file'),
+            safe_title + extension,
+            filters,
+            selected,
         )
         if not path:
             return
         path = Path(path)
         if not path.suffix:
-            options = filters.split(";;")
-            try:
-                index = options.index(selected)
-            except ValueError:
-                index = 0
-            extension = {1: ".md", 2: ".yaml", 3: ".json"}.get(index, ".txt")
-            path = path.with_suffix(extension)
+            path = path.with_suffix(filter_extension(selected, filters) or extension)
         try:
-            path.write_text(note["editor"].toPlainText(), encoding="utf-8")
+            path.write_text(content, encoding="utf-8")
         except OSError as exc:
             QMessageBox.warning(
                 self,
