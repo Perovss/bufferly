@@ -9,17 +9,46 @@ automatically on a short timer (and when the window closes).
 The andrometaculasters directory is migrated to bufferly on first launch.
 """
 
+import base64
+import csv
+import difflib
+import hashlib
+import hmac
 import html
+import io
+import ipaddress
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
+import string
 import sys
 import tempfile
 import time
+import tokenize
 import uuid
-from datetime import datetime
+import zipfile
+from collections import Counter
+from datetime import datetime, timezone
+from http import HTTPStatus
 from pathlib import Path
+from urllib.parse import (
+    parse_qsl,
+    quote,
+    unquote,
+    urlencode,
+    urlparse,
+)
+from xml.dom import minidom
+
+try:
+    import tomllib
+    HAS_TOML = True
+except ImportError:  # Python < 3.11
+    tomllib = None
+    HAS_TOML = False
 
 from PySide6.QtCore import (
     QBuffer,
@@ -66,7 +95,10 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFontDialog,
+    QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -90,6 +122,7 @@ from PySide6.QtWidgets import (
 
 from i18n import (
     DEFAULT_LANGUAGE,
+    HELP_MORE_EN,
     LANGUAGE_CODES,
     LANGUAGES,
     detect_system_language,
@@ -105,7 +138,7 @@ APP_NAME = "Bufferly"
 # Data directory name. The old name is kept for migration without losing notes.
 APP_DIR_NAME = "bufferly"
 LEGACY_APP_DIR_NAMES = ("andrometaculasters",)
-APP_VERSION = "2.2.20"
+APP_VERSION = "2.3.0"
 # Where the "Support the project" item leads. Details and payment info are in DONATE.md.
 DONATION_URL = (
     "https://github.com/Perovss/bufferly/blob/main/DONATE.md"
@@ -114,6 +147,8 @@ PROJECT_URL = "https://github.com/Perovss/bufferly"
 AUTOSAVE_DELAY_MS = 700
 DETECT_DELAY_MS = 1500
 PREVIEW_DELAY_MS = 300
+# Lint (indentation) highlighting is recomputed after a short pause.
+LINT_DELAY_MS = 350
 # Delay for closing via «×»: a double click has time to arrive.
 TAB_CLOSE_MARGIN_MS = 150
 # MIME type for dragging a tab between panes.
@@ -128,6 +163,13 @@ ORPHAN_SCREENSHOT_AGE_SECONDS = 7 * 24 * 60 * 60
 MAX_IMPORT_BYTES = 20 * 1024 * 1024
 # How many closed tabs can be restored via Ctrl+Shift+T.
 CLOSED_TAB_HISTORY = 20
+# Maximum length of a buffer (tab) name, including a duplicate suffix.
+MAX_TAB_TITLE_LENGTH = 20
+# Colours of the split-pane comparison: word fragments inside a changed line
+# get a strong background so they stay visible on any line colour.
+DIFF_WORD_COLOR = "#ffab5e"
+# Above this many lines the diff is too slow to recompute on every keystroke.
+DIFF_MAX_LINES = 20000
 
 # Optional dependencies: the app keeps working without them.
 try:
@@ -147,6 +189,21 @@ except ImportError:
     get_style_by_name = None
     STANDARD_TYPES = {}
     HAS_PYGMENTS = False
+
+try:
+    import yaml
+    HAS_YAML = True
+except ImportError:
+    yaml = None
+    HAS_YAML = False
+
+try:
+    from cryptography.fernet import Fernet, InvalidToken
+    HAS_CRYPTOGRAPHY = True
+except ImportError:
+    Fernet = None
+    InvalidToken = Exception
+    HAS_CRYPTOGRAPHY = False
 
 MARKDOWN_EXTENSIONS = ["extra", "sane_lists", "nl2br"]
 
@@ -173,6 +230,25 @@ LANGUAGE_VARIANTS = [
     ("C#", "csharp"),
 ]
 LANG_IDS = [lang_id for _, lang_id in LANGUAGE_VARIANTS]
+
+# Line-comment prefixes for the "Toggle comment" action.
+COMMENT_PREFIXES = {
+    "yaml": "#",
+    "sh": "#",
+    "python": "#",
+    "toml": "#",
+    "ini": "#",
+    "docker": "#",
+    "terraform": "#",
+    "powershell": "#",
+    "nginx": "#",
+    "make": "#",
+    "sql": "--",
+    "javascript": "//",
+    "typescript": "//",
+    "go": "//",
+    "csharp": "//",
+}
 
 # Language by file extension/name — for imports and drag&drop.
 LANGUAGE_BY_SUFFIX = {
@@ -294,6 +370,3670 @@ def filter_extension(selected_filter, filters):
         return SAVE_FILE_TYPES[index][2]
     return None
 
+
+DEFAULT_TEXT_ENCODING = "utf-8"
+
+
+def clamp_tab_title(title, limit=MAX_TAB_TITLE_LENGTH):
+    """Trim a buffer name (tab title) to the allowed length."""
+    value = (title or "").strip()
+    if len(value) > limit:
+        value = value[:limit].rstrip()
+    return value
+
+# (label, Python codec) — the label is shown in dialogs and messages.
+TEXT_ENCODINGS = [
+    ("UTF-8", "utf-8"),
+    ("UTF-8 with BOM", "utf-8-sig"),
+    ("UTF-16 (BOM)", "utf-16"),
+    ("UTF-16 LE", "utf-16-le"),
+    ("UTF-16 BE", "utf-16-be"),
+    ("UTF-32 LE", "utf-32-le"),
+    ("UTF-32 BE", "utf-32-be"),
+    ("Windows-1250", "cp1250"),
+    ("Windows-1251", "cp1251"),
+    ("Windows-1252", "cp1252"),
+    ("KOI8-R", "koi8-r"),
+    ("ISO-8859-5", "iso8859-5"),
+    ("CP866", "cp866"),
+    ("ISO-8859-1 (Latin-1)", "latin-1"),
+    ("GB18030", "gb18030"),
+    ("Big5", "big5"),
+    ("Shift_JIS", "shift_jis"),
+    ("EUC-JP", "euc-jp"),
+    ("EUC-KR", "euc-kr"),
+]
+ENCODING_LABELS = {codec: label for label, codec in TEXT_ENCODINGS}
+
+_BOM_ENCODINGS = (
+    (b"\xef\xbb\xbf", "utf-8-sig"),
+    (b"\xff\xfe\x00\x00", "utf-32-le"),
+    (b"\x00\x00\xfe\xff", "utf-32-be"),
+    (b"\xff\xfe", "utf-16"),
+    (b"\xfe\xff", "utf-16-be"),
+)
+
+# Letters that are common in real Russian and English text: needed to tell
+# a correct single-byte decoding from "mojibake" that is also made of letters.
+_RU_COMMON = frozenset("оеаинтсрвл")
+_EN_COMMON = frozenset("etaoinshrdlu")
+_SINGLE_BYTE = (
+    "cp1252", "cp1250", "cp1251", "koi8-r", "cp866", "iso8859-5", "latin-1",
+)
+_MULTI_BYTE = ("euc-jp", "shift_jis", "gb18030", "big5", "euc-kr")
+_CANDIDATE_ENCODINGS = _SINGLE_BYTE + _MULTI_BYTE
+_LATIN_PREFERENCE = {"cp1250": 0.35, "cp1252": 0.35, "latin-1": 0.25}
+# A script must cover at least this share of letters before its letter
+# statistics are trusted: a couple of high bytes must not outweigh ASCII.
+_SCRIPT_MIN_SHARE = 0.1
+
+
+def encoding_label(codec):
+    """Human-readable name for a codec; unknown codecs are shown as is."""
+    return ENCODING_LABELS.get(codec or "", codec or DEFAULT_TEXT_ENCODING)
+
+
+def _text_plausibility(text):
+    """Rough score: higher means «this decoding looks like real text»."""
+    sample = (text or "")[:20000]
+    if not sample:
+        return 0.0
+    total = len(sample)
+    controls = sum(
+        1 for ch in sample if ord(ch) < 32 and ch not in "\n\r\t\f"
+    ) + sample.count("\ufffd")
+    letters = sum(1 for ch in sample if ch.isalpha())
+    ascii_letters = sum(1 for ch in sample if ch.isascii() and ch.isalpha())
+    latin1_letters = sum(
+        1 for ch in sample if "\u00c0" <= ch <= "\u00ff" and ch.isalpha()
+    )
+    latin_ext_letters = sum(
+        1 for ch in sample if "\u0100" <= ch <= "\u024f" and ch.isalpha()
+    )
+    cyrillic = sum(1 for ch in sample if "\u0400" <= ch <= "\u04ff")
+    hanzi = sum(1 for ch in sample if "\u3400" <= ch <= "\u9fff")
+    hangul = sum(1 for ch in sample if "\uac00" <= ch <= "\ud7af")
+    kana = sum(
+        1 for ch in sample
+        if "\u3040" <= ch <= "\u30ff" or "\uff61" <= ch <= "\uff9f"
+    )
+    score = 2.0 * letters / total - 6.0 * controls / total
+    score += 0.9 * ascii_letters / total
+    if ascii_letters:
+        lower = sample.lower()
+        common = sum(1 for ch in lower if ch in _EN_COMMON) / ascii_letters
+        score += 0.6 * common * ascii_letters / total
+    score += 0.6 * latin1_letters / total
+    score += 0.8 * latin_ext_letters / total
+
+    threshold = max(2, _SCRIPT_MIN_SHARE * letters)
+    if cyrillic >= threshold:
+        lower = sample.lower()
+        common = sum(
+            1 for ch in lower
+            if "\u0400" <= ch <= "\u04ff" and ch in _RU_COMMON
+        ) / cyrillic
+        score += (2.4 * common + 0.8) * cyrillic / total
+    if hanzi >= threshold:
+        score += 2.6 * hanzi / total
+    if hangul >= threshold:
+        score += 3.0 * hangul / total
+    if kana >= threshold:
+        score += 3.2 * kana / total
+    return score
+
+
+def _guess_bomless_utf16(data):
+    """UTF-16 without a BOM: NUL bytes on every second position."""
+    sample = data[:8192]
+    if len(sample) < 4:
+        return None
+    half = len(sample) // 2
+    even_nul = sample[0::2].count(0)
+    odd_nul = sample[1::2].count(0)
+    if odd_nul >= half * 0.4 and even_nul <= half * 0.02:
+        return "utf-16-le"
+    if even_nul >= half * 0.4 and odd_nul <= half * 0.02:
+        return "utf-16-be"
+    return None
+
+
+def decode_text_bytes(data):
+    """Decode file bytes; returns (text, codec).
+
+    The order is: BOM, BOM-less UTF-16, strict UTF-8, and only then a
+    heuristic choice among legacy single-byte and CJK encodings.
+    """
+    if not data:
+        return "", DEFAULT_TEXT_ENCODING
+    for bom, codec in _BOM_ENCODINGS:
+        if data.startswith(bom):
+            try:
+                return data.decode(codec), codec
+            except UnicodeDecodeError:
+                break
+    if b"\x00" in data:
+        utf16 = _guess_bomless_utf16(data)
+        if utf16:
+            try:
+                return data.decode(utf16), utf16
+            except UnicodeDecodeError:
+                pass
+    try:
+        return data.decode("utf-8"), DEFAULT_TEXT_ENCODING
+    except UnicodeDecodeError:
+        pass
+
+    sample = data[:8192]
+    high = sum(1 for byte in sample if byte >= 0x80) / len(sample)
+    candidates = _CANDIDATE_ENCODINGS if high >= 0.25 else _SINGLE_BYTE
+    scores = {}
+    texts = {}
+    for codec in candidates:
+        try:
+            text = data.decode(codec)
+        except (UnicodeDecodeError, LookupError):
+            continue
+        texts[codec] = text
+        score = _text_plausibility(text)
+        if codec in _LATIN_PREFERENCE:
+            score += _LATIN_PREFERENCE[codec] * 0.5
+        scores[codec] = score
+
+    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+    if ranked:
+        codec, best_score = ranked[0]
+        if best_score >= 0.5:
+            # Windows-1250 and 1252 differ in a few positions only: if the
+            # difference is negligible, Western European is the safer default.
+            if codec in ("cp1250", "latin-1") and (
+                scores.get("cp1252", -1.0) >= best_score - 0.05
+            ):
+                codec = "cp1252"
+            elif codec in _MULTI_BYTE:
+                # CJK encodings overlap: with a close score, prefer the
+                # candidate that comes first in the list.
+                for other in _MULTI_BYTE:
+                    if other in scores and scores[other] >= best_score - 0.25:
+                        codec = other
+                        break
+            chosen = texts[codec]
+            window = chosen[:20000]
+            controls = sum(
+                1 for ch in window if ord(ch) < 32 and ch not in "\n\r\t\f"
+            ) / max(1, len(window))
+            if controls <= 0.05:
+                return chosen, codec
+    return data.decode("utf-8", errors="replace"), DEFAULT_TEXT_ENCODING
+
+
+def format_yaml_text(text):
+    """Reformat YAML with a stable key order and readable indentation."""
+    if not HAS_YAML:
+        raise RuntimeError("PyYAML is not installed")
+    if not text.strip():
+        return ""
+    data = yaml.safe_load(text)
+    return yaml.safe_dump(
+        data,
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+
+
+def validate_yaml_text(text):
+    """Raise a YAML parser error if the text is not valid YAML."""
+    if not HAS_YAML:
+        raise RuntimeError("PyYAML is not installed")
+    yaml.safe_load(text)
+
+
+def convert_timestamp(value):
+    """Convert between Unix timestamps and human-readable dates.
+
+    Accepts seconds, milliseconds, ISO 8601 and a few common date formats and
+    returns a report with UTC, local time, Unix seconds/milliseconds and ISO.
+    """
+    text = (value or "").strip()
+    if not text:
+        raise ValueError("empty value")
+    number = None
+    try:
+        number = float(text)
+    except ValueError:
+        number = None
+    if number is not None:
+        seconds = number / 1000.0 if abs(number) > 1e12 else number
+        local = datetime.fromtimestamp(seconds).astimezone()
+        epoch = seconds
+    else:
+        parsed = None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            for pattern in (
+                "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%d %H:%M",
+                "%Y-%m-%d",
+                "%d.%m.%Y %H:%M:%S",
+                "%d.%m.%Y",
+            ):
+                try:
+                    parsed = datetime.strptime(text, pattern)
+                    break
+                except ValueError:
+                    continue
+            if parsed is None:
+                raise ValueError(f"unrecognised date: {text}") from None
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+        local = parsed
+        epoch = parsed.timestamp()
+    utc = local.astimezone(timezone.utc)
+    return (
+        f"UTC: {utc:%Y-%m-%d %H:%M:%S}Z\n"
+        f"Local: {local:%Y-%m-%d %H:%M:%S %Z}\n"
+        f"Unix: {int(epoch)}\n"
+        f"Unix ms: {int(epoch * 1000)}\n"
+        f"ISO 8601: {utc.isoformat()}"
+    )
+
+
+def build_diff(old_text, new_text, old_name, new_name):
+    """Unified diff between two tab contents."""
+    return "\n".join(
+        difflib.unified_diff(
+            (old_text or "").splitlines(),
+            (new_text or "").splitlines(),
+            fromfile=old_name,
+            tofile=new_name,
+            lineterm="",
+        )
+    )
+
+
+# --------------------------------------------------------- devops utilities
+
+
+def _join_lines(lines, original):
+    """Join lines back, keeping a trailing newline from the source text."""
+    result = "\n".join(lines)
+    if original.endswith("\n") and lines:
+        result += "\n"
+    return result
+
+
+def sort_lines(text, reverse=False):
+    """Sort lines alphabetically (case sensitive)."""
+    return _join_lines(sorted(text.splitlines(), reverse=reverse), text)
+
+
+def dedupe_lines(text):
+    """Drop repeated lines, keeping the first occurrence."""
+    seen = set()
+    result = []
+    for line in text.splitlines():
+        if line not in seen:
+            seen.add(line)
+            result.append(line)
+    return _join_lines(result, text)
+
+
+def remove_empty_lines(text):
+    """Drop lines that are empty or contain only whitespace."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    return _join_lines(lines, text)
+
+
+def trim_trailing_spaces(text):
+    """Remove spaces and tabs at the end of every line."""
+    return "\n".join(line.rstrip(" \t") for line in text.splitlines()) + (
+        "\n" if text.endswith("\n") else ""
+    )
+
+
+def tabs_to_spaces(text, width=4):
+    """Replace tabs with the given number of spaces."""
+    return text.replace("\t", " " * max(1, int(width)))
+
+
+def reverse_lines(text):
+    """Reverse the order of the lines."""
+    return _join_lines(list(reversed(text.splitlines())), text)
+
+
+def _name_words(text):
+    """Split identifiers into words: XMLParser, snake_case, kebab-case."""
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", text or "")
+    spaced = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", " ", spaced)
+    return [word for word in re.split(r"[^A-Za-z0-9]+", spaced) if word]
+
+
+def to_snake_case(text):
+    return "_".join(word.lower() for word in _name_words(text))
+
+
+def to_kebab_case(text):
+    return "-".join(word.lower() for word in _name_words(text))
+
+
+def to_camel_case(text):
+    words = _name_words(text)
+    if not words:
+        return ""
+    first = words[0].lower()
+    return first + "".join(word[:1].upper() + word[1:].lower() for word in words[1:])
+
+
+def to_title_case(text):
+    return text.title()
+
+
+def to_sentence_case(text):
+    stripped = text.strip()
+    if not stripped:
+        return text
+    return stripped[:1].upper() + stripped[1:].lower()
+
+
+def hash_text(text, algorithm="sha256"):
+    """Hex digest of the text (UTF-8) using the given hash algorithm."""
+    name = algorithm.lower().replace("-", "")
+    try:
+        digest = hashlib.new(name)
+    except ValueError:
+        raise ValueError(f"unknown hash algorithm: {algorithm}") from None
+    digest.update(text.encode("utf-8"))
+    return digest.hexdigest()
+
+
+def hex_encode(text):
+    return text.encode("utf-8").hex()
+
+
+def hex_decode(text):
+    cleaned = re.sub(r"(?i)0x", "", text)
+    cleaned = re.sub(r"[\s:,-]+", "", cleaned)
+    return bytes.fromhex(cleaned).decode("utf-8", errors="replace")
+
+
+def escape_json_string(text):
+    """Escape text so it can be pasted inside a JSON string."""
+    return json.dumps(text, ensure_ascii=False)[1:-1]
+
+
+def unescape_json_string(text):
+    """Decode JSON string escapes (quotes around the value are optional)."""
+    stripped = text.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        stripped = stripped[1:-1]
+    return json.loads('"' + stripped + '"')
+
+
+def yaml_to_json(text):
+    if not HAS_YAML:
+        raise RuntimeError("PyYAML is not installed")
+    return json.dumps(yaml.safe_load(text), indent=2, ensure_ascii=False)
+
+
+def json_to_yaml(text):
+    if not HAS_YAML:
+        raise RuntimeError("PyYAML is not installed")
+    return yaml.safe_dump(
+        json.loads(text),
+        allow_unicode=True,
+        sort_keys=False,
+        default_flow_style=False,
+    )
+
+
+def csv_to_json(text):
+    """Convert CSV with a header row into a JSON array of objects."""
+    reader = csv.DictReader(io.StringIO(text))
+    rows = list(reader)
+    return json.dumps(rows, indent=2, ensure_ascii=False)
+
+
+def format_xml_text(text):
+    """Pretty-print XML with two-space indentation."""
+    document = minidom.parseString(text)
+    pretty = document.toprettyxml(indent="  ")
+    lines = [line for line in pretty.splitlines() if line.strip()]
+    return "\n".join(lines) + "\n"
+
+
+def validate_json_text(text):
+    json.loads(text)
+
+
+def exception_line(exc):
+    """Best-effort 1-based source line for a parser or validation error."""
+    mark = getattr(exc, "problem_mark", None)
+    if mark is not None and getattr(mark, "line", None) is not None:
+        return int(mark.line) + 1
+    lineno = getattr(exc, "lineno", None)
+    if lineno:
+        return int(lineno)
+    position = getattr(exc, "position", None)
+    if isinstance(position, (tuple, list)) and position:
+        return int(position[0])
+    line = getattr(exc, "line", None)
+    if isinstance(line, int):
+        return line
+    return None
+
+
+_KUBE_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+_KUBE_SUBDOMAIN = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
+
+
+def validate_kubernetes_name(text, subdomain=False):
+    """Check a Kubernetes object name (RFC 1123 label or subdomain)."""
+    name = text.strip()
+    if not name:
+        raise ValueError("the name is empty")
+    limit = 253 if subdomain else 63
+    if len(name) > limit:
+        raise ValueError(f"the name must be at most {limit} characters")
+    pattern = _KUBE_SUBDOMAIN if subdomain else _KUBE_LABEL
+    if not pattern.match(name):
+        raise ValueError(
+            "only lowercase letters, digits, '-' and '.' are allowed; "
+            "the name must start and end with a letter or digit"
+        )
+    return name
+
+
+_IPV4_CANDIDATE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IPV6_CANDIDATE = re.compile(
+    r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?![\w:])"
+)
+_URL_CANDIDATE = re.compile(r"https?://[^\s<>'\"\]\[(){}]+", re.IGNORECASE)
+
+
+def extract_ips(text):
+    """All unique IPv4/IPv6 addresses in the text, in order of appearance."""
+    found = []
+    seen = set()
+
+    def collect(pattern):
+        for match in pattern.finditer(text):
+            candidate = match.group()
+            try:
+                ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            if candidate not in seen:
+                seen.add(candidate)
+                found.append((match.start(), candidate))
+
+    collect(_IPV4_CANDIDATE)
+    collect(_IPV6_CANDIDATE)
+    return [value for _position, value in sorted(found)]
+
+
+def extract_urls(text):
+    """All unique http(s) URLs in the text, without trailing punctuation."""
+    found = []
+    seen = set()
+    for match in _URL_CANDIDATE.finditer(text):
+        url = match.group().rstrip(".,;:!?)]}'\"")
+        if url and url not in seen:
+            seen.add(url)
+            found.append(url)
+    return found
+
+
+def parse_url_text(text):
+    """Report the components of an absolute URL."""
+    url = text.strip()
+    if not url:
+        raise ValueError("empty value")
+    parsed = urlparse(url)
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError("expected an absolute URL with a scheme and a host")
+    lines = [
+        f"Scheme: {parsed.scheme}",
+        f"Host: {parsed.hostname or '–'}",
+        f"Port: {parsed.port if parsed.port is not None else '–'}",
+        f"Path: {parsed.path or '/'}",
+        f"Query: {parsed.query or '–'}",
+        f"Fragment: {parsed.fragment or '–'}",
+    ]
+    if parsed.username:
+        lines.append(f"User: {parsed.username}")
+    if parsed.password:
+        lines.append(f"Password: {'*' * len(parsed.password)}")
+    parameters = parse_qsl(parsed.query, keep_blank_values=True)
+    if parameters:
+        lines.append("Parameters:")
+        lines.extend(f"  {key} = {value}" for key, value in parameters)
+    return "\n".join(lines)
+
+
+def ip_network_report(text):
+    """Describe an IP address or a CIDR network."""
+    value = text.strip()
+    if not value:
+        raise ValueError("empty value")
+    interface = ipaddress.ip_interface(value) if "/" in value else None
+    if interface is not None:
+        address = interface.ip
+        network = interface.network
+    else:
+        address = ipaddress.ip_address(value)
+        network = ipaddress.ip_network(address)
+    lines = [f"Address: {address}", f"Version: IPv{network.version}"]
+    if network.version == 4:
+        lines.extend(
+            [
+                f"Network: {network.network_address}",
+                f"Netmask: {network.netmask}",
+                f"Broadcast: {network.broadcast_address}",
+            ]
+        )
+        if network.prefixlen == 32:
+            lines.append(f"Host range: {network.network_address}")
+        elif network.prefixlen == 31:
+            lines.append(
+                f"Host range: {network.network_address} – "
+                f"{network.broadcast_address}"
+            )
+        else:
+            lines.append(
+                f"Host range: {network.network_address + 1} – "
+                f"{network.broadcast_address - 1}"
+            )
+        if network.prefixlen >= 31:
+            usable = network.num_addresses
+        else:
+            usable = max(network.num_addresses - 2, 0)
+    else:
+        lines.append(f"Network: {network.network_address}/{network.prefixlen}")
+        if network.num_addresses > 1:
+            lines.append(f"First: {network.network_address + 1}")
+            lines.append(f"Last: {network.broadcast_address - 1}")
+        usable = network.num_addresses
+    lines.extend(
+        [
+            f"Prefix length: /{network.prefixlen}",
+            f"Usable hosts: {usable}",
+            f"Private: {'yes' if network.is_private else 'no'}",
+            f"Global: {'yes' if network.is_global else 'no'}",
+        ]
+    )
+    return "\n".join(lines)
+
+
+# Common TCP ports; port lookup also falls back to this table only.
+COMMON_PORTS = {
+    20: "ftp-data",
+    21: "ftp",
+    22: "ssh",
+    23: "telnet",
+    25: "smtp",
+    53: "dns",
+    80: "http",
+    110: "pop3",
+    123: "ntp",
+    143: "imap",
+    161: "snmp",
+    389: "ldap",
+    443: "https",
+    445: "smb",
+    465: "smtps",
+    514: "syslog",
+    587: "submission",
+    636: "ldaps",
+    873: "rsync",
+    993: "imaps",
+    995: "pop3s",
+    1433: "mssql",
+    1521: "oracle",
+    2181: "zookeeper",
+    2379: "etcd-client",
+    2380: "etcd-peer",
+    3000: "grafana",
+    3100: "loki",
+    3128: "squid",
+    3306: "mysql",
+    3389: "rdp",
+    4317: "otlp-grpc",
+    4318: "otlp-http",
+    5000: "registry",
+    5432: "postgresql",
+    5601: "kibana",
+    5672: "amqp",
+    5900: "vnc",
+    5984: "couchdb",
+    6379: "redis",
+    6443: "kubernetes-api",
+    7000: "cassandra",
+    8000: "http-alt",
+    8080: "http-alt",
+    8081: "http-alt",
+    8086: "influxdb",
+    8200: "vault",
+    8443: "https-alt",
+    8500: "consul",
+    9000: "minio",
+    9042: "cassandra-native",
+    9090: "prometheus",
+    9092: "kafka",
+    9200: "elasticsearch",
+    9300: "elasticsearch-transport",
+    9418: "git",
+    10250: "kubelet",
+    11211: "memcached",
+    15672: "rabbitmq-management",
+    27017: "mongodb",
+}
+
+
+def port_lookup(text):
+    """Look up a service by TCP port, or the ports of a service by name."""
+    value = text.strip().lower()
+    if not value:
+        raise ValueError("empty value")
+    if value.isdigit():
+        port = int(value)
+        if not 0 <= port <= 65535:
+            raise ValueError("the port must be between 0 and 65535")
+        return f"{port}/tcp: {COMMON_PORTS.get(port, 'unknown')}"
+    matches = sorted(
+        port
+        for port, name in COMMON_PORTS.items()
+        if value == name or value in name.split("-")
+    )
+    if not matches:
+        raise ValueError(f"unknown service: {value}")
+    return "\n".join(f"{port}/tcp: {COMMON_PORTS[port]}" for port in matches)
+
+
+def random_password(length=20, symbols=True):
+    """A random password that always has upper, lower and digit characters."""
+    length = max(4, int(length))
+    alphabet = string.ascii_letters + string.digits
+    if symbols:
+        alphabet += "!@#$%^&*()-_=+[]{}:,.?"
+    while True:
+        password = "".join(secrets.choice(alphabet) for _ in range(length))
+        if not any(char.islower() for char in password):
+            continue
+        if not any(char.isupper() for char in password):
+            continue
+        if not any(char.isdigit() for char in password):
+            continue
+        if symbols and not any(not char.isalnum() for char in password):
+            continue
+        return password
+
+
+def uuid7():
+    """A time-ordered UUID version 7 (48-bit milliseconds + random bits)."""
+    milliseconds = int(time.time() * 1000) & ((1 << 48) - 1)
+    value = (
+        (milliseconds << 80)
+        | (0x7 << 76)
+        | (secrets.randbits(12) << 64)
+        | (0b10 << 62)
+        | secrets.randbits(62)
+    )
+    return str(uuid.UUID(int=value))
+
+
+def ssh_fingerprints(text):
+    """MD5 and SHA-256 fingerprints of an OpenSSH public key."""
+    key = text.strip()
+    if not key:
+        raise ValueError("empty value")
+    parts = key.split()
+    if len(parts) >= 2 and parts[0].startswith(
+        ("ssh-", "ecdsa-", "sk-ssh-", "sk-ecdsa-")
+    ):
+        key_type = parts[0]
+        blob = parts[1]
+        comment = " ".join(parts[2:])
+    elif parts and parts[0].startswith("AAAA"):
+        key_type = "unknown"
+        blob = parts[0]
+        comment = ""
+    else:
+        raise ValueError(
+            "expected an OpenSSH public key, for example: "
+            "ssh-ed25519 AAAA…"
+        )
+    raw = base64.b64decode(blob + "=" * (-len(blob) % 4))
+    md5 = hashlib.md5(raw).hexdigest()
+    md5_colons = ":".join(md5[index:index + 2] for index in range(0, len(md5), 2))
+    sha256 = base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
+    lines = [f"Type: {key_type}", f"MD5: {md5_colons}", f"SHA256: {sha256.rstrip('=')}"]
+    if comment:
+        lines.append(f"Comment: {comment}")
+    return "\n".join(lines)
+
+
+def certificate_info(text):
+    """Describe a PEM certificate: subject, issuer, validity, SAN."""
+    if not HAS_CRYPTOGRAPHY:
+        raise RuntimeError("cryptography is not installed")
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+
+    certificate = x509.load_pem_x509_certificate(text.encode("utf-8"))
+
+    not_before = getattr(certificate, "not_valid_before_utc", None)
+    if not_before is None:
+        not_before = certificate.not_valid_before.replace(tzinfo=timezone.utc)
+    not_after = getattr(certificate, "not_valid_after_utc", None)
+    if not_after is None:
+        not_after = certificate.not_valid_after.replace(tzinfo=timezone.utc)
+    lines = [
+        f"Subject: {certificate.subject.rfc4514_string()}",
+        f"Issuer: {certificate.issuer.rfc4514_string()}",
+        f"Serial: {certificate.serial_number:x}",
+        f"Not before: {not_before:%Y-%m-%d %H:%M:%S} UTC",
+        f"Not after: {not_after:%Y-%m-%d %H:%M:%S} UTC",
+        f"Signature: {certificate.signature_algorithm_oid._name}",
+        "SHA-256: "
+        + ":".join(
+            f"{byte:02x}" for byte in certificate.fingerprint(hashes.SHA256())
+        ),
+    ]
+    try:
+        san = certificate.extensions.get_extension_for_class(
+            x509.SubjectAlternativeName
+        )
+    except x509.ExtensionNotFound:
+        san = None
+    if san is not None:
+        names = san.value.get_values_for_type(x509.DNSName)
+        if names:
+            lines.append("SAN DNS: " + ", ".join(names))
+        addresses = [
+            str(value)
+            for value in san.value.get_values_for_type(x509.IPAddress)
+        ]
+        if addresses:
+            lines.append("SAN IP: " + ", ".join(addresses))
+    now = datetime.now(timezone.utc)
+    if now > not_after:
+        status = "expired"
+    elif now < not_before:
+        status = "not yet valid"
+    else:
+        status = "valid"
+    lines.append(f"Status: {status}")
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------ more text utilities
+
+
+def sort_unique_lines(text, reverse=False):
+    """Sort lines and drop duplicates in one step."""
+    return _join_lines(sorted(set(text.splitlines()), reverse=reverse), text)
+
+
+def number_lines(text, start=1):
+    """Prefix every line with a right-aligned number."""
+    lines = text.splitlines()
+    width = len(str(start + max(len(lines) - 1, 0)))
+    numbered = [
+        f"{start + index:>{width}}  {line}"
+        for index, line in enumerate(lines)
+    ]
+    return _join_lines(numbered, text)
+
+
+def shuffle_lines(text):
+    """Randomize the line order."""
+    lines = text.splitlines()
+    secrets.SystemRandom().shuffle(lines)
+    return _join_lines(lines, text)
+
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def strip_ansi(text):
+    """Remove ANSI colour and cursor escape sequences from logs."""
+    return _ANSI_ESCAPE.sub("", text)
+
+
+def collapse_blank_lines(text):
+    """Replace runs of blank lines with a single blank line."""
+    lines = []
+    blank = False
+    for line in text.splitlines():
+        if line.strip():
+            lines.append(line)
+            blank = False
+        elif lines and not blank:
+            lines.append("")
+            blank = True
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return _join_lines(lines, text)
+
+
+def join_lines(text, separator=", "):
+    """Join all lines into one line with the given separator."""
+    return separator.join(text.splitlines())
+
+
+def split_lines(text, separator=","):
+    """Split the text by a separator and put every item on its own line."""
+    parts = [part.strip() for part in text.split(separator)]
+    return "\n".join(part for part in parts if part)
+
+
+def quote_lines(text):
+    """Turn every line into a JSON string, separated by commas."""
+    return ",\n".join(
+        json.dumps(line, ensure_ascii=False) for line in text.splitlines()
+    )
+
+
+# --------------------------------------------------- more convert utilities
+
+
+def base64url_encode(text):
+    """URL-safe Base64 without the trailing padding."""
+    return (
+        base64.urlsafe_b64encode(text.encode("utf-8"))
+        .decode("ascii")
+        .rstrip("=")
+    )
+
+
+def base64url_decode(text):
+    """Decode URL-safe Base64 that may be missing its padding."""
+    cleaned = text.strip()
+    raw = base64.urlsafe_b64decode(cleaned + "=" * (-len(cleaned) % 4))
+    return raw.decode("utf-8", errors="replace")
+
+
+def html_encode(text):
+    return html.escape(text, quote=True)
+
+
+def html_decode(text):
+    return html.unescape(text)
+
+
+def csv_to_markdown(text):
+    """Render CSV with a header row as a Markdown table."""
+    rows = [row for row in csv.reader(io.StringIO(text)) if row]
+    if not rows:
+        return ""
+    width = max(len(row) for row in rows)
+
+    def render(row):
+        cells = [str(cell).replace("|", "\\|") for cell in row]
+        cells.extend([""] * (width - len(cells)))
+        return "| " + " | ".join(cells) + " |"
+
+    lines = [
+        render(rows[0]),
+        "| " + " | ".join("---" for _ in range(width)) + " |",
+    ]
+    lines.extend(render(row) for row in rows[1:])
+    return "\n".join(lines)
+
+
+def jsonl_to_json(text):
+    """Convert JSON Lines into a pretty JSON array."""
+    records = [
+        json.loads(line) for line in text.splitlines() if line.strip()
+    ]
+    return json.dumps(records, indent=2, ensure_ascii=False)
+
+
+def json_to_jsonl(text):
+    """Convert a JSON array into one compact JSON value per line."""
+    data = json.loads(text)
+    if not isinstance(data, list):
+        raise ValueError("a JSON array is required")
+    return "\n".join(
+        json.dumps(item, ensure_ascii=False) for item in data
+    ) + ("\n" if data else "")
+
+
+def toml_to_json(text):
+    if not HAS_TOML:
+        raise RuntimeError("TOML support requires Python 3.11 or newer")
+    return json.dumps(tomllib.loads(text), indent=2, ensure_ascii=False)
+
+
+def dotenv_to_json(text):
+    """Convert KEY=VALUE lines into a JSON object."""
+    data = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if (
+            len(value) >= 2
+            and value[0] == value[-1]
+            and value[0] in "\"'"
+        ):
+            value = value[1:-1]
+        if key:
+            data[key] = value
+    return json.dumps(data, indent=2, ensure_ascii=False)
+
+
+def json_to_dotenv(text):
+    """Convert a JSON object into KEY=VALUE lines."""
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("a JSON object is required")
+    lines = []
+    for key, value in data.items():
+        if isinstance(value, (dict, list)):
+            value = json.dumps(value, ensure_ascii=False)
+        elif value is None:
+            value = ""
+        elif isinstance(value, bool):
+            value = "true" if value else "false"
+        else:
+            value = str(value)
+        if re.search(r"[\s#\"'=]", value):
+            value = '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        lines.append(f"{key}={value}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def query_to_json(text):
+    """Convert a query string or a full URL query into a JSON object."""
+    value = text.strip()
+    parsed = urlparse(value)
+    query = parsed.query if parsed.query else value.lstrip("?")
+    data = {}
+    for key, item in parse_qsl(query, keep_blank_values=True):
+        if key in data:
+            if isinstance(data[key], list):
+                data[key].append(item)
+            else:
+                data[key] = [data[key], item]
+        else:
+            data[key] = item
+    return json.dumps(data, indent=2, ensure_ascii=False)
+
+
+def json_to_query(text):
+    """Convert a JSON object into a URL query string."""
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("a JSON object is required")
+    pairs = []
+    for key, value in data.items():
+        items = value if isinstance(value, list) else [value]
+        for item in items:
+            if item is None:
+                rendered = ""
+            elif isinstance(item, bool):
+                rendered = "true" if item else "false"
+            elif isinstance(item, (dict, list)):
+                rendered = json.dumps(item, ensure_ascii=False)
+            else:
+                rendered = str(item)
+            pairs.append((str(key), rendered))
+    return urlencode(pairs)
+
+
+# ----------------------------------------------------- more data utilities
+
+
+def minify_json_text(text):
+    return json.dumps(json.loads(text), separators=(",", ":"), ensure_ascii=False)
+
+
+def minify_xml_text(text):
+    """Remove whitespace-only text nodes between XML elements."""
+    document = minidom.parseString(text)
+
+    def strip(node):
+        for child in list(node.childNodes):
+            if (
+                child.nodeType == child.TEXT_NODE
+                and not child.data.strip()
+            ):
+                node.removeChild(child)
+            elif child.hasChildNodes():
+                strip(child)
+
+    strip(document.documentElement)
+    return document.documentElement.toxml()
+
+
+def _yaml_documents(text):
+    if not HAS_YAML:
+        raise RuntimeError("PyYAML is not installed")
+    return [doc for doc in yaml.safe_load_all(text) if doc is not None]
+
+
+_REPORT_ISSUE_LINE = re.compile(
+    r"^\s*Line\s+(\d+):\s*(?:\[([A-Za-z]+)\]\s*)?(.+?)\s*$"
+)
+_REPORT_ERROR_LINE = re.compile(
+    r"^\s*(First|Last) error:\s*line\s+(\d+)\s*$"
+)
+
+
+def report_issues(report):
+    """Extract line-based issues from a text report.
+
+    Report helpers use ``Line N: [severity] message``. Several problems on one
+    line are merged into a single tooltip, and the most serious severity wins.
+    """
+    rank = {"error": 0, "warning": 1, "warn": 1, "info": 2, "note": 2}
+    by_line = {}
+    for raw in str(report).splitlines():
+        match = _REPORT_ISSUE_LINE.match(raw)
+        if match is None:
+            error_match = _REPORT_ERROR_LINE.match(raw)
+            if error_match is not None:
+                by_line.setdefault(int(error_match.group(2)), []).append(
+                    ("error", f"{error_match.group(1)} error")
+                )
+            continue
+        severity = (match.group(2) or "warning").lower()
+        if severity == "warn":
+            severity = "warning"
+        if severity == "note":
+            severity = "info"
+        message = match.group(3).strip()
+        if not message:
+            continue
+        by_line.setdefault(int(match.group(1)), []).append(
+            (severity, message)
+        )
+    issues = []
+    for line in sorted(by_line):
+        entries = by_line[line]
+        severity = min(
+            (item[0] for item in entries),
+            key=lambda value: rank.get(value, 1),
+        )
+        messages = []
+        for _severity, message in entries:
+            if message not in messages:
+                messages.append(message)
+        issues.append((line, severity, "; ".join(messages)))
+    return issues
+
+
+def _selection_line_offset(editor, text):
+    """Document line offset when a tool reads only the selected text."""
+    if editor is None:
+        return 0
+    cursor = editor.textCursor()
+    if not cursor.hasSelection():
+        return 0
+    selected = cursor.selectedText().replace("\u2029", "\n")
+    if selected != text:
+        return 0
+    # blockNumber() follows the cursor position (the far end of the
+    # selection); the offset must start at the selection anchor instead.
+    start = min(cursor.position(), cursor.anchor())
+    block = editor.document().findBlock(start)
+    return block.blockNumber() if block.isValid() else cursor.blockNumber()
+
+
+def kubernetes_resources(text):
+    """List kind/name for every Kubernetes object in multi-document YAML."""
+    lines = []
+    for document in _yaml_documents(text):
+        if not isinstance(document, dict):
+            continue
+        kind = document.get("kind")
+        if not kind:
+            continue
+        metadata = document.get("metadata") or {}
+        name = metadata.get("name") or ""
+        namespace = metadata.get("namespace")
+        line = f"{kind}/{name}" if name else str(kind)
+        if namespace:
+            line += f" (namespace: {namespace})"
+        lines.append(line)
+    if not lines:
+        raise ValueError("no Kubernetes resources found")
+    return "\n".join(lines)
+
+
+def kubernetes_images(text):
+    """Collect every container image referenced in Kubernetes YAML."""
+    images = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key == "image" and isinstance(value, str):
+                    if value not in images:
+                        images.append(value)
+                else:
+                    walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    for document in _yaml_documents(text):
+        walk(document)
+    if not images:
+        raise ValueError("no container images found")
+    return "\n".join(images)
+
+
+# ------------------------------------------------- CI/CD and container tools
+
+
+def _logical_dockerfile_lines(text):
+    """Dockerfile instructions with continuation lines joined."""
+    instructions = []
+    buffer = ""
+    start = 0
+    for number, raw in enumerate(text.splitlines(), 1):
+        stripped = raw.strip()
+        if not buffer and (not stripped or stripped.startswith("#")):
+            continue
+        if not buffer:
+            start = number
+        if stripped.endswith("\\"):
+            buffer += stripped[:-1] + " "
+            continue
+        buffer += stripped
+        instructions.append((start, re.sub(r"\s+", " ", buffer.strip())))
+        buffer = ""
+    if buffer:
+        instructions.append((start, re.sub(r"\s+", " ", buffer.strip())))
+    return instructions
+
+
+def dockerfile_report(text):
+    """Static checks for common Dockerfile problems."""
+    instructions = _logical_dockerfile_lines(text)
+    if not instructions:
+        raise ValueError("the Dockerfile is empty")
+    issues = []
+    froms = []
+    users = []
+    secret_names = re.compile(
+        r"(?i)\b([A-Z0-9_]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|"
+        r"PRIVATE_KEY)[A-Z0-9_]*)\s*=\s*(\S+)"
+    )
+    for number, line in instructions:
+        upper = line.upper()
+        if upper.startswith("FROM "):
+            parts = line.split()[1:]
+            image = next(
+                (part for part in parts if not part.startswith("--")
+                 and part.upper() != "AS"),
+                "",
+            )
+            if image:
+                froms.append(image)
+                tag = image.rsplit("/", 1)[-1]
+                if "@" not in image and (
+                    ":" not in tag or tag.endswith(":latest")
+                ):
+                    issues.append(
+                        (number, "warning",
+                         f"FROM uses an unpinned image: {image}")
+                    )
+        elif upper.startswith("ADD "):
+            sources = line.split()[1:]
+            archive = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz",
+                       ".zip")
+            if not any(source.startswith(("http://", "https://"))
+                       for source in sources) and not any(
+                source.endswith(archive) for source in sources
+            ):
+                issues.append(
+                    (number, "warning",
+                     "ADD is used where COPY would be enough")
+                )
+        elif upper.startswith("RUN "):
+            command = line[4:]
+            if re.search(r"apt-get\s+install", command):
+                if "--no-install-recommends" not in command:
+                    issues.append(
+                        (number, "warning",
+                         "apt-get install without --no-install-recommends")
+                    )
+                if "/var/lib/apt/lists" not in command:
+                    issues.append(
+                        (number, "warning",
+                         "apt-get lists are not removed in the same RUN")
+                    )
+            if re.search(r"\bpip3?\s+install", command) and (
+                "--no-cache-dir" not in command
+            ):
+                issues.append(
+                    (number, "warning",
+                     "pip install without --no-cache-dir")
+                )
+        elif upper.startswith(("ENV ", "ARG ")):
+            match = secret_names.search(line)
+            if match and match.group(2) not in ('""', "''"):
+                issues.append(
+                    (number, "warning",
+                     f"possible secret in {line.split()[0]}: "
+                     f"{match.group(1)}")
+                )
+        elif upper.startswith("USER "):
+            users.append(line.split(None, 1)[1].strip())
+    if not froms:
+        issues.append((1, "error", "no FROM instruction"))
+    if not users:
+        issues.append(
+            (instructions[-1][0], "warning",
+             "no USER instruction; the image runs as root")
+        )
+    elif users[-1].split(":")[0] in ("root", "0"):
+        issues.append(
+            (instructions[-1][0], "warning", "the final USER is root")
+        )
+    if not any(
+        line.upper().startswith(("CMD ", "ENTRYPOINT "))
+        for _number, line in instructions
+    ):
+        issues.append(
+            (instructions[-1][0], "warning",
+             "no CMD or ENTRYPOINT instruction")
+        )
+    issues.sort(key=lambda item: (item[0], item[1] != "error"))
+    if not issues:
+        return "Dockerfile check: no issues found."
+    lines = [f"Dockerfile check: {len(issues)} issue(s)", ""]
+    for number, severity, message in issues:
+        lines.append(f"Line {number}: [{severity}] {message}")
+    errors = sum(1 for issue in issues if issue[1] == "error")
+    warnings = len(issues) - errors
+    lines.extend(
+        ["", f"Summary: {errors} error(s), {warnings} warning(s)"]
+    )
+    return "\n".join(lines)
+
+
+def _compose_service_blocks(text):
+    """Map Compose service names to their 0-based line ranges."""
+    lines = text.splitlines()
+    blocks = {}
+    indent = None
+    in_services = False
+    for index, raw in enumerate(lines):
+        if not in_services:
+            if re.match(r"^services:\s*(?:#.*)?$", raw):
+                in_services = True
+            continue
+        if raw and not raw[0].isspace() and not raw.startswith("#"):
+            break
+        match = re.match(r"^(\s+)([A-Za-z0-9_.-]+):\s*(?:#.*)?$", raw)
+        if not match:
+            continue
+        current = len(match.group(1))
+        if indent is None:
+            indent = current
+        if current == indent:
+            blocks[match.group(2)] = [index, len(lines)]
+    ordered = sorted(blocks.items(), key=lambda item: item[1][0])
+    for position, (_name, bounds) in enumerate(ordered[:-1]):
+        bounds[1] = ordered[position + 1][1][0]
+    return {name: tuple(bounds) for name, bounds in blocks.items()}
+
+
+def _line_in_block(lines, bounds, pattern, default):
+    start, end = bounds
+    for index in range(start, min(end, len(lines))):
+        if re.search(pattern, lines[index]):
+            return index + 1
+    return default
+
+
+def compose_report(text):
+    """Summarise Docker Compose services and flag obvious problems."""
+    data = yaml.safe_load(text) if HAS_YAML else None
+    if not isinstance(data, dict):
+        raise ValueError("a Docker Compose file is required")
+    services = data.get("services")
+    if not isinstance(services, dict) or not services:
+        raise ValueError("no services found")
+    text_lines = text.splitlines()
+    blocks = _compose_service_blocks(text)
+    lines = [f"Compose services: {len(services)}"]
+    warnings = []
+    for name, config in services.items():
+        bounds = blocks.get(str(name), (0, len(text_lines)))
+        service_line = bounds[0] + 1 if text_lines else 1
+        if not isinstance(config, dict):
+            warnings.append(
+                (service_line,
+                 f"{name}: the service definition is not a mapping")
+            )
+            continue
+        lines.extend(["", str(name)])
+        image = config.get("image")
+        build = config.get("build")
+        if image:
+            lines.append(f"  image: {image}")
+            tag = str(image).rsplit("/", 1)[-1]
+            if "@" not in str(image) and (
+                ":" not in tag or tag.endswith(":latest")
+            ):
+                image_line = _line_in_block(
+                    text_lines,
+                    bounds,
+                    r"\bimage:\s*" + re.escape(str(image)),
+                    service_line,
+                )
+                warnings.append(
+                    (image_line,
+                     f"{name}: image tag is not pinned ({image})")
+                )
+        elif build:
+            context = (
+                build.get("context", ".") if isinstance(build, dict)
+                else build
+            )
+            lines.append(f"  build: {context}")
+        else:
+            warnings.append(
+                (service_line, f"{name}: no image or build section")
+            )
+        ports = config.get("ports") or []
+        if ports:
+            rendered = []
+            for item in ports:
+                if isinstance(item, dict):
+                    target = item.get("target", "")
+                    published = item.get("published")
+                    protocol = item.get("protocol", "tcp")
+                    if published:
+                        rendered.append(
+                            f"{published}:{target}/{protocol}"
+                        )
+                    else:
+                        rendered.append(f"{target}/{protocol}")
+                else:
+                    rendered.append(str(item))
+            lines.append(f"  ports: {', '.join(rendered)}")
+        environment = config.get("environment")
+        if environment:
+            lines.append(
+                f"  environment: {len(environment)} variable(s)"
+            )
+        volumes = config.get("volumes") or []
+        if volumes:
+            lines.append(f"  volumes: {len(volumes)}")
+        depends = config.get("depends_on")
+        if depends:
+            names = (
+                list(depends.keys()) if isinstance(depends, dict)
+                else list(depends)
+            )
+            lines.append(
+                "  depends_on: " + ", ".join(str(item) for item in names)
+            )
+        health = config.get("healthcheck")
+        lines.append(f"  healthcheck: {'yes' if health else 'no'}")
+        restart = config.get("restart")
+        if restart:
+            lines.append(f"  restart: {restart}")
+        if config.get("privileged"):
+            warnings.append(
+                (
+                    _line_in_block(
+                        text_lines, bounds, r"\bprivileged:\s*true\b",
+                        service_line,
+                    ),
+                    f"{name}: privileged mode is enabled",
+                )
+            )
+        if config.get("network_mode") == "host":
+            warnings.append(
+                (
+                    _line_in_block(
+                        text_lines, bounds,
+                        r"\bnetwork_mode:\s*['\"]?host\b",
+                        service_line,
+                    ),
+                    f"{name}: host network mode is enabled",
+                )
+            )
+    lines.append("")
+    if warnings:
+        warnings.sort(key=lambda item: item[0])
+        lines.append("Warnings:")
+        lines.extend(
+            f"  Line {line}: {message}" for line, message in warnings
+        )
+    else:
+        lines.append("No obvious problems found.")
+    return "\n".join(lines)
+
+
+def _ci_github_report(data):
+    jobs = data.get("jobs") or {}
+    if not jobs:
+        raise ValueError("no CI jobs found")
+    lines = ["CI provider: GitHub Actions", f"Jobs: {len(jobs)}"]
+    for name, job in jobs.items():
+        job = job if isinstance(job, dict) else {}
+        runner = job.get("runs-on", "?")
+        steps = job.get("steps") or []
+        actions = []
+        for step in steps:
+            if isinstance(step, dict) and step.get("uses"):
+                actions.append(str(step["uses"]))
+        lines.extend(["", str(name)])
+        lines.append(f"  runs-on: {runner}")
+        lines.append(f"  steps: {len(steps)}")
+        if actions:
+            lines.append("  actions: " + ", ".join(actions))
+    return "\n".join(lines)
+
+
+_GITLAB_RESERVED = {
+    "stages", "variables", "default", "include", "workflow", "image",
+    "services", "before_script", "after_script", "cache", "types",
+}
+
+
+def _ci_gitlab_report(data):
+    jobs = {
+        key: value for key, value in data.items()
+        if key not in _GITLAB_RESERVED and not str(key).startswith(".")
+        and isinstance(value, dict)
+    }
+    stages = data.get("stages") or []
+    if not jobs:
+        raise ValueError("no CI jobs found")
+    lines = ["CI provider: GitLab CI"]
+    if stages:
+        lines.append("Stages: " + ", ".join(str(stage) for stage in stages))
+    lines.append(f"Jobs: {len(jobs)}")
+    for name, job in jobs.items():
+        lines.extend(["", str(name)])
+        stage = job.get("stage", "test")
+        lines.append(f"  stage: {stage}")
+        image = job.get("image")
+        if image:
+            lines.append(f"  image: {image}")
+        script = job.get("script") or []
+        if isinstance(script, str):
+            script = [script]
+        lines.append(f"  script: {len(script)} command(s)")
+        rules = job.get("rules") or []
+        if rules:
+            lines.append(f"  rules: {len(rules)}")
+        when = job.get("when")
+        if when:
+            lines.append(f"  when: {when}")
+    return "\n".join(lines)
+
+
+def ci_report(text):
+    """Describe GitHub Actions or GitLab CI jobs."""
+    if not HAS_YAML:
+        raise RuntimeError("PyYAML is not installed")
+    data = yaml.safe_load(text)
+    if not isinstance(data, dict):
+        raise ValueError("a CI configuration is required")
+    jobs = data.get("jobs")
+    if isinstance(jobs, dict):
+        return _ci_github_report(data)
+    return _ci_gitlab_report(data)
+
+
+def ci_template(provider, stack):
+    """A ready-to-use GitHub Actions or GitLab CI pipeline."""
+    python_steps = [
+        "      - uses: actions/checkout@v4",
+        "      - uses: actions/setup-python@v5",
+        "        with:",
+        '          python-version: "3.12"',
+        "      - run: pip install -r requirements.txt",
+        "      - run: pytest -q",
+    ]
+    node_steps = [
+        "      - uses: actions/checkout@v4",
+        "      - uses: actions/setup-node@v4",
+        "        with:",
+        '          node-version: "20"',
+        "          cache: npm",
+        "      - run: npm ci",
+        "      - run: npm test",
+    ]
+    docker_steps = [
+        "      - uses: actions/checkout@v4",
+        "      - uses: docker/setup-buildx-action@v3",
+        "      - uses: docker/build-push-action@v6",
+        "        with:",
+        "          context: .",
+        "          push: false",
+        "          tags: app:ci",
+    ]
+    if provider == "github":
+        steps = {
+            "python": python_steps,
+            "node": node_steps,
+            "docker": docker_steps,
+        }.get(stack, python_steps)
+        job = "build" if stack == "docker" else "test"
+        return "\n".join(
+            ["name: CI", "", "on:", "  push:", "    branches: [main]",
+             "  pull_request:", "", "jobs:", f"  {job}:",
+             "    runs-on: ubuntu-latest", "    steps:", *steps]
+        ) + "\n"
+    if provider == "gitlab":
+        if stack == "docker":
+            return "\n".join(
+                ["stages:", "  - build", "", "build:", "  stage: build",
+                 "  image: docker:27", "  services:",
+                 "    - docker:27-dind", "  variables:",
+                 '    DOCKER_TLS_CERTDIR: ""', "  script:",
+                 "    - docker build -t app:ci ."]
+            ) + "\n"
+        if stack == "node":
+            image = "node:20"
+            commands = ["npm ci", "npm test"]
+        else:
+            image = "python:3.12"
+            commands = ["pip install -r requirements.txt", "pytest -q"]
+        return "\n".join(
+            ["stages:", "  - test", "", "default:", f"  image: {image}",
+             "", "test:", "  stage: test", "  script:"]
+            + [f"    - {command}" for command in commands]
+        ) + "\n"
+    raise ValueError("unknown CI provider")
+
+
+# ------------------------------------------------------------- log tools
+
+
+_LOG_LEVEL = re.compile(
+    r"\b(TRACE|DEBUG|INFO|NOTICE|WARN(?:ING)?|ERROR|CRIT(?:ICAL)?|"
+    r"FATAL|ALERT|EMERG)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalise_log_level(value):
+    value = str(value).upper()
+    if value.startswith("WARN"):
+        return "WARN"
+    if value.startswith("CRIT") or value in (
+        "FATAL", "ALERT", "EMERG"
+    ):
+        return "ERROR"
+    if value == "NOTICE":
+        return "INFO"
+    return value
+
+
+def _log_message(line):
+    text = _LOG_LEVEL.sub(" ", line, count=1)
+    text = re.sub(r"^\s*\[[^\]]*\]\s*", "", text)
+    text = re.sub(
+        r"^\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+        r"(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*",
+        "",
+        text,
+    )
+    text = re.sub(r"^\s*\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s*", "", text)
+    text = re.sub(r"\b(?:pid|PID)[=: ]\d+\b", " ", text)
+    text = re.sub(r"\b\d+\b", "#", text)
+    text = re.sub(r"\s+", " ", text).strip(" -:|\t")
+    return text[:120]
+
+
+def log_report(text):
+    """Count log levels, first/last errors and repeated messages."""
+    lines = text.splitlines()
+    counts = Counter()
+    first_line = {}
+    last_line = {}
+    messages = Counter()
+    for number, line in enumerate(lines, 1):
+        match = _LOG_LEVEL.search(line)
+        if not match:
+            continue
+        level = _normalise_log_level(match.group(1))
+        counts[level] += 1
+        first_line.setdefault(level, number)
+        last_line[level] = number
+        message = _log_message(line)
+        if message:
+            messages[message] += 1
+    report = [f"Log summary: {len(lines)} line(s)"]
+    if not counts:
+        report.extend(["", "No log levels detected."])
+        return "\n".join(report)
+    report.extend(["", "Levels:"])
+    order = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
+    for level in order + sorted(set(counts) - set(order)):
+        if counts.get(level):
+            report.append(f"  {level} {counts[level]}")
+    if counts.get("ERROR"):
+        report.extend(
+            ["", f"First error: line {first_line['ERROR']}",
+             f"Last error: line {last_line['ERROR']}"]
+        )
+    if messages:
+        report.extend(["", "Top messages:"])
+        for message, count in messages.most_common(5):
+            report.append(f"  {count} × {message}")
+    return "\n".join(report)
+
+
+def filter_log_lines(text, level):
+    """Keep only lines of one level (WARNING counts as WARN)."""
+    wanted = _normalise_log_level(level)
+    result = []
+    for line in text.splitlines():
+        match = _LOG_LEVEL.search(line)
+        if match and _normalise_log_level(match.group(1)) == wanted:
+            result.append(line)
+    return "\n".join(result)
+
+
+_ACCESS_LOG = re.compile(
+    r'^(?P<ip>\S+) \S+ \S+ \[(?P<time>[^\]]+)\] "(?P<request>[^"]*)" '
+    r'(?P<status>\d{3}) (?P<size>\S+)'
+)
+
+
+def _human_bytes(size):
+    value = float(size)
+    for unit in ("B", "KB", "MB", "GB"):
+        if value < 1024 or unit == "GB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} TB"
+
+
+def access_log_report(text):
+    """Summarise an nginx/Apache combined access log."""
+    records = []
+    for number, line in enumerate(text.splitlines(), 1):
+        match = _ACCESS_LOG.match(line)
+        if match:
+            records.append((match, number))
+    if not records:
+        raise ValueError("no access log lines found")
+    statuses = Counter(match.group("status") for match, _n in records)
+    clients = Counter(match.group("ip") for match, _n in records)
+    paths = Counter()
+    total_bytes = 0
+    first_error_line = None
+    for match, number in records:
+        if match.group("status")[:1] in ("4", "5") and (
+            first_error_line is None
+        ):
+            first_error_line = number
+        request = match.group("request").split()
+        paths[request[1] if len(request) > 1 else
+              (request[0] if request else "-")] += 1
+        size = match.group("size")
+        if size.isdigit():
+            total_bytes += int(size)
+    classes = Counter(f"{status[0]}xx" for status in statuses.elements())
+    lines = [f"Access log summary: {len(records)} request(s)", "",
+             "Status codes:"]
+    for status, count in statuses.most_common():
+        lines.append(f"  {status} {count}")
+    lines.append(
+        "Classes: " + ", ".join(
+            f"{name} {count}" for name, count in sorted(classes.items())
+        )
+    )
+    errors = sum(
+        count for status, count in statuses.items()
+        if status[:1] in ("4", "5")
+    )
+    lines.extend(["", "Top client IPs:"])
+    for client, count in clients.most_common(5):
+        lines.append(f"  {client} {count}")
+    lines.extend(["", "Top paths:"])
+    for path, count in paths.most_common(5):
+        lines.append(f"  {path} {count}")
+    lines.extend(
+        ["", f"Errors (4xx/5xx): {errors}",
+         f"Transferred: {_human_bytes(total_bytes)}"]
+    )
+    if first_error_line is not None:
+        lines.append(f"First error: line {first_error_line}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------- curl converter
+
+
+_CURL_VALUE_OPTIONS = {
+    "-o", "--output", "--connect-timeout", "--max-time", "-m", "--retry",
+    "--proxy", "--cacert", "--cert", "--key", "--resolve", "--interface",
+    "--limit-rate", "--max-redirs", "--write-out", "-w", "--range", "-r",
+}
+
+
+def parse_curl(text):
+    """Parse a curl command into request fields."""
+    cleaned = re.sub(r"^(\$|>|PS>)\s*", "", text.strip())
+    tokens = shlex.split(cleaned)
+    if not tokens or tokens[0].lower() not in ("curl", "curl.exe"):
+        raise ValueError("the command must start with curl")
+    method = None
+    url = None
+    headers = []
+    data = []
+    user = None
+    insecure = False
+    json_mode = False
+    index = 1
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ("-X", "--request"):
+            index += 1
+            if index < len(tokens):
+                method = tokens[index].upper()
+        elif token in ("-H", "--header"):
+            index += 1
+            if index < len(tokens):
+                headers.append(tokens[index])
+        elif token in (
+            "-d", "--data", "--data-raw", "--data-binary", "--data-ascii",
+            "--data-urlencode",
+        ):
+            index += 1
+            if index < len(tokens):
+                data.append(tokens[index])
+        elif token == "--json":
+            index += 1
+            if index < len(tokens):
+                data.append(tokens[index])
+            json_mode = True
+            headers.extend(
+                ["Content-Type: application/json",
+                 "Accept: application/json"]
+            )
+        elif token in ("-u", "--user"):
+            index += 1
+            if index < len(tokens):
+                user = tokens[index]
+        elif token in ("-b", "--cookie"):
+            index += 1
+            if index < len(tokens):
+                headers.append("Cookie: " + tokens[index])
+        elif token in ("-A", "--user-agent"):
+            index += 1
+            if index < len(tokens):
+                headers.append("User-Agent: " + tokens[index])
+        elif token in ("-e", "--referer"):
+            index += 1
+            if index < len(tokens):
+                headers.append("Referer: " + tokens[index])
+        elif token == "--url":
+            index += 1
+            if index < len(tokens):
+                url = tokens[index]
+        elif token in ("-F", "--form", "-T", "--upload-file"):
+            raise ValueError("multipart and upload requests are not supported")
+        elif token in ("-k", "--insecure"):
+            insecure = True
+        elif token in ("-I", "--head"):
+            method = "HEAD"
+        elif token in _CURL_VALUE_OPTIONS:
+            index += 1
+        elif token.startswith("-"):
+            pass
+        elif url is None:
+            url = token
+        index += 1
+    if not url:
+        raise ValueError("no URL found in the curl command")
+    if method is None:
+        method = "POST" if data else "GET"
+    header_map = {}
+    for header in headers:
+        if ":" in header:
+            key, value = header.split(":", 1)
+            header_map[key.strip()] = value.strip()
+    return {
+        "url": url,
+        "method": method,
+        "headers": header_map,
+        "data": "&".join(data) if data else None,
+        "user": user,
+        "insecure": insecure,
+        "json_mode": json_mode,
+    }
+
+
+def _py_string(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _python_curl_code(parts):
+    lines = ["import requests", "",
+             f"url = {_py_string(parts['url'])}"]
+    headers = parts["headers"]
+    if headers:
+        lines.append("headers = {")
+        for key, value in headers.items():
+            lines.append(f"    {_py_string(key)}: {_py_string(value)},")
+        lines.append("}")
+    args = [f"    {_py_string(parts['method'])},", "    url,"]
+    if headers:
+        args.append("    headers=headers,")
+    if parts["user"]:
+        user, _sep, password = parts["user"].partition(":")
+        args.append(f"    auth=({_py_string(user)}, {_py_string(password)}),")
+    payload = parts["data"]
+    if payload is not None:
+        json_payload = parts["json_mode"] or str(
+            parts["headers"].get("Content-Type", "")
+        ).lower().startswith("application/json")
+        if json_payload:
+            try:
+                parsed = json.loads(payload)
+            except ValueError:
+                args.append(f"    data={_py_string(payload)},")
+            else:
+                lines.append(
+                    "data = " + json.dumps(parsed, indent=4, ensure_ascii=False)
+                )
+                args.append("    json=data,")
+        else:
+            args.append(f"    data={_py_string(payload)},")
+    if parts["insecure"]:
+        args.append("    verify=False,")
+    args.append("    timeout=30,")
+    lines.extend(["response = requests.request("] + args + [")"])
+    lines.extend(["print(response.status_code)", "print(response.text)"])
+    return "\n".join(lines)
+
+
+def _javascript_curl_code(parts):
+    headers = dict(parts["headers"])
+    auth_expression = None
+    if parts["user"]:
+        user, _sep, password = parts["user"].partition(":")
+        auth_expression = (
+            '"Basic " + btoa(' + _py_string(user + ":" + password) + ')'
+        )
+    options = []
+    if parts["method"] != "GET":
+        options.append("method: " + _py_string(parts["method"]) + ",")
+    if headers or auth_expression:
+        options.append("headers: {")
+        for key, value in headers.items():
+            options.append(
+                f"  {_py_string(key)}: {_py_string(value)},"
+            )
+        if auth_expression:
+            options.append(
+                f'  "Authorization": {auth_expression},'
+            )
+        options.append("},")
+    payload = parts["data"]
+    if payload is not None:
+        json_payload = parts["json_mode"] or str(
+            parts["headers"].get("Content-Type", "")
+        ).lower().startswith("application/json")
+        if json_payload:
+            try:
+                parsed = json.loads(payload)
+            except ValueError:
+                options.append("body: " + _py_string(payload) + ",")
+            else:
+                body = json.dumps(parsed, indent=2, ensure_ascii=False)
+                options.append(
+                    "body: JSON.stringify(\n" + body + "),"
+                )
+        else:
+            options.append("body: " + _py_string(payload) + ",")
+    if not options:
+        return "\n".join(
+            [f"const response = await fetch({_py_string(parts['url'])});",
+             "console.log(response.status);",
+             "console.log(await response.text());"]
+        )
+    option_lines = []
+    for option in options:
+        option_lines.extend("  " + line for line in option.splitlines())
+    lines = ["const options = {", *option_lines, "};", "",
+             f"const response = await fetch({_py_string(parts['url'])}, options);",
+             "console.log(response.status);",
+             "console.log(await response.text());"]
+    return "\n".join(lines)
+
+
+def _go_curl_code(parts):
+    payload = parts["data"]
+    imports = ["fmt", "io", "net/http"]
+    if payload is not None:
+        imports.insert(0, "bytes")
+    if parts["insecure"]:
+        imports.append("crypto/tls")
+    imports = sorted(imports)
+    body = (
+        "bytes.NewBufferString(" + _py_string(payload) + ")"
+        if payload is not None else "nil"
+    )
+    lines = [
+        "package main",
+        "",
+        "import (",
+        *[f'    "{name}"' for name in imports],
+        ")",
+        "",
+        "func main() {",
+        f'    req, err := http.NewRequest({_py_string(parts["method"])}, '
+        f'{_py_string(parts["url"])}, {body})',
+        "    if err != nil {",
+        "        panic(err)",
+        "    }",
+    ]
+    for key, value in parts["headers"].items():
+        lines.append(
+            f"    req.Header.Set({_py_string(key)}, {_py_string(value)})"
+        )
+    if parts["user"]:
+        user, _sep, password = parts["user"].partition(":")
+        lines.append(
+            f"    req.SetBasicAuth({_py_string(user)}, {_py_string(password)})"
+        )
+    if parts["insecure"]:
+        lines.extend([
+            "    client := &http.Client{",
+            "        Transport: &http.Transport{",
+            "            TLSClientConfig: &tls.Config{InsecureSkipVerify: true},",
+            "        },",
+            "    }",
+        ])
+    else:
+        lines.append("    client := &http.Client{}")
+    lines.extend([
+        "    resp, err := client.Do(req)",
+        "    if err != nil {",
+        "        panic(err)",
+        "    }",
+        "    defer resp.Body.Close()",
+        "    data, _ := io.ReadAll(resp.Body)",
+        "    fmt.Println(resp.Status)",
+        "    fmt.Println(string(data))",
+        "}",
+    ])
+    return "\n".join(lines)
+
+
+def curl_to_code(text, target):
+    """Convert a curl command to Python, JavaScript or Go."""
+    parts = parse_curl(text)
+    if target == "python":
+        return _python_curl_code(parts)
+    if target == "javascript":
+        return _javascript_curl_code(parts)
+    if target == "go":
+        return _go_curl_code(parts)
+    raise ValueError("unknown target language")
+
+
+# ------------------------------------------------------- network log tools
+
+
+_SS_STATES = {
+    "LISTEN", "UNCONN", "ESTAB", "TIME-WAIT", "SYN-SENT", "CLOSE-WAIT",
+    "LAST-ACK", "FIN-WAIT-1", "FIN-WAIT-2", "SYN-RECV", "CLOSING",
+}
+_SS_PROCESS = re.compile(r'users:\(\("([^"]+)",pid=(\d+)')
+
+
+def listening_ports_report(text):
+    """Summarise listening ports from `ss -tulpn` or `netstat` output."""
+    entries = []
+    for line in text.splitlines():
+        tokens = line.split()
+        if not tokens:
+            continue
+        proto = tokens[0].lower()
+        if proto not in ("tcp", "tcp4", "tcp6", "udp", "udp4", "udp6"):
+            continue
+        state = tokens[1].upper() if len(tokens) > 1 else ""
+        local = ""
+        process = ""
+        pid = ""
+        if state in _SS_STATES and len(tokens) >= 5:
+            local = tokens[4]
+            match = _SS_PROCESS.search(line)
+            if match:
+                process, pid = match.group(1), match.group(2)
+        elif len(tokens) >= 4:
+            local = tokens[3]
+            for token in tokens[5:]:
+                if "/" in token and token.split("/", 1)[0].isdigit():
+                    pid, process = token.split("/", 1)
+                    break
+        if not local:
+            continue
+        if proto.startswith("tcp") and "LISTEN" not in line.upper():
+            continue
+        host, separator, port = local.rpartition(":")
+        if not separator or not port.isdigit():
+            continue
+        entries.append(
+            (int(port), proto.rstrip("46"), host or "*", process, pid)
+        )
+    if not entries:
+        raise ValueError("no listening ports found")
+    grouped = {}
+    for port, proto, host, process, pid in entries:
+        item = grouped.setdefault(
+            (port, proto), {"hosts": [], "processes": []}
+        )
+        if host not in item["hosts"]:
+            item["hosts"].append(host)
+        if process:
+            label = process + (f" (pid {pid})" if pid else "")
+            if label not in item["processes"]:
+                item["processes"].append(label)
+    lines = [f"Listening ports: {len(grouped)}"]
+    for (port, proto), item in sorted(grouped.items()):
+        hosts = ", ".join(sorted(item["hosts"]))
+        process = ", ".join(item["processes"]) or "unknown process"
+        lines.append(f"  {port}/{proto} on {hosts}: {process}")
+    return "\n".join(lines)
+
+
+_DNS_ANSWER = re.compile(
+    r"^(\S+)\s+(\d+)\s+IN\s+"
+    r"(A|AAAA|CNAME|MX|TXT|NS|SOA|SRV|PTR|CAA)\s+(.+)$",
+    re.IGNORECASE,
+)
+
+
+def dns_report(text):
+    """Summarise dig, nslookup or host output."""
+    records = []
+    question = ""
+    current_name = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith(";"):
+            match = re.match(r";(\S+)\s+IN\s+(\S+)", line)
+            if match and not question:
+                question = f"{match.group(1)} {match.group(2)}"
+            continue
+        match = _DNS_ANSWER.match(line)
+        if match:
+            records.append(
+                (match.group(1), int(match.group(2)),
+                 match.group(3).upper(), match.group(4).strip())
+            )
+            continue
+        match = re.match(r"^Name:\s*(\S+)", line)
+        if match:
+            current_name = match.group(1)
+            continue
+        match = re.match(r"^Address(?:es)?:\s*(\S+)", line)
+        if match and current_name and "#" not in match.group(1):
+            value = match.group(1)
+            records.append(
+                (current_name, None,
+                 "AAAA" if ":" in value else "A", value)
+            )
+            continue
+        match = re.match(
+            r"^(\S+) has (IPv6 )?address (\S+)$", line
+        )
+        if match:
+            records.append(
+                (match.group(1), None,
+                 "AAAA" if match.group(2) else "A", match.group(3))
+            )
+    if not records:
+        raise ValueError("no DNS records found")
+    lines = [
+        f"DNS records for {question}:" if question
+        else f"DNS records: {len(records)}",
+        "",
+    ]
+    for name, ttl, record_type, value in records:
+        suffix = f" (TTL {ttl})" if ttl is not None else ""
+        lines.append(f"{record_type} {name}{suffix}: {value}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------- firewall tools
+
+
+IPTABLES_TABLES = ("filter", "nat", "mangle", "raw", "security")
+IPTABLES_CHAINS = (
+    "INPUT", "OUTPUT", "FORWARD", "PREROUTING", "POSTROUTING",
+)
+IPTABLES_PROTOCOLS = (
+    "all", "tcp", "udp", "icmp", "icmpv6", "sctp", "udplite", "esp",
+    "ah", "gre",
+)
+IPTABLES_STATES = (
+    "NEW", "ESTABLISHED", "RELATED", "INVALID", "UNTRACKED",
+)
+IPTABLES_TARGETS = (
+    "ACCEPT", "DROP", "REJECT", "LOG", "RETURN", "MASQUERADE", "SNAT",
+    "DNAT", "QUEUE", "NFQUEUE", "NOTRACK",
+)
+IPTABLES_REJECT_WITH = (
+    "icmp-port-unreachable", "icmp-net-unreachable",
+    "icmp-host-unreachable", "icmp-proto-unreachable",
+    "icmp-net-prohibited", "icmp-host-prohibited",
+    "icmp-admin-prohibited", "tcp-reset",
+)
+IPTABLES_LOG_LEVELS = (
+    "emerg", "alert", "crit", "error", "warning", "notice", "info",
+    "debug",
+)
+
+
+def _iptables_token(value, label):
+    value = str(value or "").strip()
+    if not value:
+        raise ValueError(f"{label} is required")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+        raise ValueError(f"invalid {label.lower()}: {value}")
+    return value
+
+
+def _iptables_address(value, ipv6, label):
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    try:
+        if "/" in value:
+            version = ipaddress.ip_network(value, strict=False).version
+        else:
+            version = ipaddress.ip_address(value).version
+    except ValueError as exc:
+        raise ValueError(
+            f"{label} must be an IP address or CIDR: {value}"
+        ) from exc
+    expected = 6 if ipv6 else 4
+    if version != expected:
+        family = "IPv6" if ipv6 else "IPv4"
+        raise ValueError(f"{label} must be an {family} address: {value}")
+    return value
+
+
+def _iptables_port_spec(value):
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    result = []
+    for chunk in value.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            raise ValueError("empty port value")
+        if ":" in chunk:
+            low, _sep, high = chunk.partition(":")
+        elif "-" in chunk:
+            low, _sep, high = chunk.partition("-")
+        else:
+            low = high = chunk
+        if not low.isdigit() or not high.isdigit():
+            raise ValueError(f"ports must be numeric: {chunk}")
+        first, last = int(low), int(high)
+        if not 1 <= first <= 65535 or not 1 <= last <= 65535:
+            raise ValueError(f"port is out of range: {chunk}")
+        if first > last:
+            raise ValueError(f"port range is reversed: {chunk}")
+        result.append(str(first) if first == last else f"{first}:{last}")
+    return ",".join(result)
+
+
+def _iptables_states(values):
+    result = []
+    for value in values:
+        name = str(value or "").strip().upper()
+        if not name:
+            continue
+        if name not in IPTABLES_STATES:
+            raise ValueError(f"unknown connection state: {value}")
+        if name not in result:
+            result.append(name)
+    return result
+
+
+def _iptables_nat_value(value, label):
+    value = str(value or "").strip()
+    if not value:
+        raise ValueError(f"{label} is required for this target")
+    if re.search(r"\s", value):
+        raise ValueError(f"{label} must not contain spaces")
+    return value
+
+
+def build_iptables_command(
+    table="filter",
+    chain="INPUT",
+    action="append",
+    position=1,
+    protocol="all",
+    source="",
+    destination="",
+    source_negate=False,
+    destination_negate=False,
+    in_interface="",
+    out_interface="",
+    source_port="",
+    destination_port="",
+    states=(),
+    target="ACCEPT",
+    reject_with="",
+    log_prefix="",
+    log_level="",
+    to_source="",
+    to_destination="",
+    to_ports="",
+    comment="",
+    ipv6=False,
+    sudo=False,
+):
+    """Build an iptables/ip6tables command from rule fields."""
+    table = str(table or "").strip().lower()
+    if table not in IPTABLES_TABLES:
+        raise ValueError(f"unknown table: {table}")
+    chain = _iptables_token(chain, "chain")
+    if action not in ("append", "insert"):
+        raise ValueError(f"unknown action: {action}")
+    try:
+        position = int(position)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("position must be a number") from exc
+    if position < 1:
+        raise ValueError("position must be 1 or greater")
+    protocol = str(protocol or "").strip().lower()
+    if protocol and protocol != "all":
+        if protocol not in IPTABLES_PROTOCOLS and not (
+            protocol.isdigit() and 0 <= int(protocol) <= 255
+        ):
+            raise ValueError(f"unknown protocol: {protocol}")
+    else:
+        protocol = ""
+    source = _iptables_address(source, ipv6, "source")
+    destination = _iptables_address(destination, ipv6, "destination")
+    port_capable = protocol in ("tcp", "udp", "sctp", "udplite") or (
+        protocol.isdigit() and int(protocol) in (6, 17, 132, 136)
+    )
+    source_port = _iptables_port_spec(source_port)
+    destination_port = _iptables_port_spec(destination_port)
+    if (source_port or destination_port) and not port_capable:
+        raise ValueError(
+            "ports require a tcp, udp, sctp or udplite protocol"
+        )
+    in_interface = str(in_interface or "").strip()
+    out_interface = str(out_interface or "").strip()
+    for label, value in (
+        ("in interface", in_interface),
+        ("out interface", out_interface),
+    ):
+        if value and re.search(r"\s", value):
+            raise ValueError(f"{label} must not contain spaces")
+    states = _iptables_states(states)
+    target = _iptables_token(target, "target")
+    if target.upper() in IPTABLES_TARGETS:
+        target = target.upper()
+    comment = str(comment or "").strip()
+    if "\n" in comment:
+        raise ValueError("the comment must be a single line")
+    if len(comment) > 256:
+        raise ValueError("the comment must be 256 characters or shorter")
+
+    tokens = ["sudo"] if sudo else []
+    tokens.append("ip6tables" if ipv6 else "iptables")
+    tokens.extend(["-t", table])
+    if action == "insert":
+        tokens.extend(["-I", chain, str(position)])
+    else:
+        tokens.extend(["-A", chain])
+    if protocol:
+        tokens.extend(["-p", protocol])
+    if source:
+        if source_negate:
+            tokens.append("!")
+        tokens.extend(["-s", source])
+    if destination:
+        if destination_negate:
+            tokens.append("!")
+        tokens.extend(["-d", destination])
+    if in_interface:
+        tokens.extend(["-i", in_interface])
+    if out_interface:
+        tokens.extend(["-o", out_interface])
+    if source_port:
+        tokens.extend(["--sport", source_port])
+    if destination_port:
+        tokens.extend(["--dport", destination_port])
+    if states:
+        tokens.extend(["-m", "conntrack", "--ctstate", ",".join(states)])
+    if comment:
+        tokens.extend(["-m", "comment", "--comment", comment])
+    tokens.extend(["-j", target])
+    if target == "REJECT":
+        if reject_with:
+            if reject_with not in IPTABLES_REJECT_WITH:
+                raise ValueError(f"unknown reject reason: {reject_with}")
+            tokens.extend(["--reject-with", reject_with])
+    elif target == "LOG":
+        log_prefix = str(log_prefix or "")
+        if "\n" in log_prefix:
+            raise ValueError("the log prefix must be a single line")
+        if log_prefix:
+            tokens.extend(["--log-prefix", log_prefix])
+        if log_level:
+            if log_level not in IPTABLES_LOG_LEVELS:
+                raise ValueError(f"unknown log level: {log_level}")
+            tokens.extend(["--log-level", log_level])
+    elif target == "SNAT":
+        tokens.extend(
+            ["--to-source", _iptables_nat_value(to_source, "to-source")]
+        )
+    elif target == "DNAT":
+        tokens.extend(
+            [
+                "--to-destination",
+                _iptables_nat_value(to_destination, "to-destination"),
+            ]
+        )
+    elif target == "MASQUERADE" and to_ports:
+        tokens.extend(["--to-ports", _iptables_port_spec(to_ports)])
+    return shlex.join(tokens)
+
+
+# ----------------------------------------------- configuration and secrets
+
+
+_ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def dotenv_report(text):
+    """Check a .env file for syntax problems and duplicate keys."""
+    issues = []
+    seen = {}
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            issues.append(
+                (number, "warning",
+                 "export is not needed in .env files")
+            )
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            issues.append((number, "error", "missing ="))
+            continue
+        key_part, value = line.split("=", 1)
+        key = key_part.strip()
+        if not key:
+            issues.append((number, "error", "empty key"))
+            continue
+        if not _ENV_KEY.match(key):
+            issues.append(
+                (number, "error", f"invalid key name: {key}")
+            )
+        if key != key_part:
+            issues.append(
+                (number, "warning", f"spaces around the key: {key}")
+            )
+        if key in seen:
+            issues.append(
+                (number, "warning",
+                 f"duplicate key: {key} (first on line {seen[key]})")
+            )
+        else:
+            seen[key] = number
+        if not value:
+            issues.append((number, "info", f"empty value: {key}"))
+            continue
+        quote = value[0] if value[0] in "\"'" else ""
+        if quote and not value.endswith(quote):
+            issues.append(
+                (number, "error", f"unterminated quote for {key}")
+            )
+        elif quote:
+            if value.endswith(quote) and value[-1] != quote:
+                issues.append(
+                    (number, "warning",
+                     f"unexpected text after the closing quote: {key}")
+                )
+        elif re.search(r"\s", value) or "#" in value:
+            issues.append(
+                (number, "warning",
+                 f"value with spaces or # should be quoted: {key}")
+            )
+    if not issues:
+        return ".env check: no issues found."
+    lines = [f".env check: {len(issues)} issue(s)", ""]
+    for number, severity, message in issues:
+        lines.append(f"Line {number}: [{severity}] {message}")
+    errors = sum(1 for issue in issues if issue[1] == "error")
+    warnings = sum(1 for issue in issues if issue[1] == "warning")
+    infos = len(issues) - errors - warnings
+    lines.extend(
+        ["", f"Summary: {errors} error(s), {warnings} warning(s), "
+             f"{infos} note(s)"]
+    )
+    return "\n".join(lines)
+
+
+_K8S_WORKLOADS = {
+    "Pod", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet",
+    "ReplicationController", "Job", "CronJob",
+}
+_K8S_PROBED = {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet"}
+
+
+def _yaml_node_mapping(node):
+    if not isinstance(node, yaml.MappingNode):
+        return {}
+    return {
+        key.value: value
+        for key, value in node.value
+        if isinstance(key, yaml.ScalarNode)
+    }
+
+
+def _yaml_node_scalar(node):
+    if isinstance(node, yaml.ScalarNode):
+        return node.value
+    return None
+
+
+def _yaml_node_line(node, default=1):
+    if node is not None and getattr(node, "start_mark", None) is not None:
+        return node.start_mark.line + 1
+    return default
+
+
+def _walk_yaml_nodes(node):
+    yield node
+    if isinstance(node, yaml.MappingNode):
+        for _key, value in node.value:
+            yield from _walk_yaml_nodes(value)
+    elif isinstance(node, yaml.SequenceNode):
+        for value in node.value:
+            yield from _walk_yaml_nodes(value)
+
+
+def _k8s_node_info(node):
+    """Line numbers for a Kubernetes document from its composed YAML node."""
+    mapping = _yaml_node_mapping(node)
+    kind_node = mapping.get("kind")
+    metadata_node = mapping.get("metadata")
+    metadata = _yaml_node_mapping(metadata_node)
+    kind = _yaml_node_scalar(kind_node) or ""
+    name = _yaml_node_scalar(metadata.get("name")) or ""
+    label = f"{kind}/{name}" if name else str(kind)
+    info = {
+        "label": label,
+        "resource_line": _yaml_node_line(kind_node or node),
+        "metadata_line": _yaml_node_line(metadata_node or node),
+        "key_lines": {},
+        "containers": {},
+    }
+    for child in _walk_yaml_nodes(node):
+        child_map = _yaml_node_mapping(child)
+        if not child_map:
+            continue
+        for key in ("hostNetwork", "hostPID", "hostIPC", "hostPath"):
+            if key in child_map and key not in info["key_lines"]:
+                info["key_lines"][key] = _yaml_node_line(child_map[key])
+        is_container = "name" in child_map and any(
+            key in child_map
+            for key in (
+                "image", "resources", "securityContext", "livenessProbe",
+                "readinessProbe", "command", "args", "ports", "env",
+            )
+        )
+        if is_container:
+            cname = _yaml_node_scalar(child_map.get("name")) or ""
+            if cname and cname not in info["containers"]:
+                container_line = _yaml_node_line(child_map.get("name"))
+                info["containers"][cname] = {
+                    "line": container_line,
+                    "image_line": _yaml_node_line(
+                        child_map.get("image"), container_line
+                    ),
+                    "resources_line": _yaml_node_line(
+                        child_map.get("resources"), container_line
+                    ),
+                    "security_line": _yaml_node_line(
+                        child_map.get("securityContext"), container_line
+                    ),
+                }
+    return info
+
+
+def _k8s_pod_spec(document):
+    kind = document.get("kind")
+    spec = document.get("spec") or {}
+    if kind == "Pod":
+        return spec if isinstance(spec, dict) else {}
+    if kind == "CronJob":
+        spec = ((spec.get("jobTemplate") or {}).get("spec") or {})
+    template = ((spec.get("template") or {}).get("spec") or {})
+    return template if isinstance(template, dict) else {}
+
+
+def k8s_audit_report(text):
+    """Audit Kubernetes manifests for common production problems."""
+    documents = _yaml_documents(text)
+    try:
+        nodes = [
+            node for node in yaml.compose_all(text) if node is not None
+        ]
+    except Exception:
+        nodes = []
+    resources = []
+    issues = []
+    for index, document in enumerate(documents):
+        if not isinstance(document, dict):
+            continue
+        kind = document.get("kind")
+        if not kind:
+            continue
+        metadata = document.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+        name = metadata.get("name") or "?"
+        label = f"{kind}/{name}"
+        resources.append(label)
+        if index < len(nodes):
+            info = _k8s_node_info(nodes[index])
+        else:
+            info = {
+                "resource_line": 1,
+                "metadata_line": 1,
+                "key_lines": {},
+                "containers": {},
+            }
+
+        def add(message, line=None):
+            issues.append(
+                (int(line or info["resource_line"]), "warning", message)
+            )
+
+        for field in ("apiVersion", "metadata"):
+            if field not in document:
+                add(f"{label}: missing {field}")
+        if not metadata.get("name"):
+            add(f"{label}: metadata.name is missing", info["metadata_line"])
+        if kind not in _K8S_WORKLOADS:
+            continue
+        pod = _k8s_pod_spec(document)
+        if pod.get("hostNetwork"):
+            add(f"{label}: hostNetwork is enabled",
+                info["key_lines"].get("hostNetwork"))
+        if pod.get("hostPID"):
+            add(f"{label}: hostPID is enabled",
+                info["key_lines"].get("hostPID"))
+        if pod.get("hostIPC"):
+            add(f"{label}: hostIPC is enabled",
+                info["key_lines"].get("hostIPC"))
+        for container in pod.get("containers") or []:
+            if not isinstance(container, dict):
+                continue
+            cname = container.get("name") or "container"
+            container_info = info["containers"].get(cname, {})
+            container_line = container_info.get("line")
+            image = str(container.get("image") or "")
+            if not image:
+                add(f"{label}: container {cname} has no image",
+                    container_line)
+            elif "@" not in image:
+                tag = image.rsplit("/", 1)[-1]
+                if ":" not in tag or tag.endswith(":latest"):
+                    add(
+                        f"{label}: container {cname} uses an unpinned "
+                        f"image ({image})",
+                        container_info.get("image_line", container_line),
+                    )
+            resources_spec = container.get("resources")
+            if not isinstance(resources_spec, dict):
+                resources_spec = {}
+            if not resources_spec.get("requests"):
+                add(
+                    f"{label}: container {cname} has no resources.requests",
+                    container_info.get("resources_line", container_line),
+                )
+            if not resources_spec.get("limits"):
+                add(
+                    f"{label}: container {cname} has no resources.limits",
+                    container_info.get("resources_line", container_line),
+                )
+            security = container.get("securityContext")
+            if not isinstance(security, dict):
+                security = {}
+            if security.get("privileged"):
+                add(
+                    f"{label}: container {cname} is privileged",
+                    container_info.get("security_line", container_line),
+                )
+            if security.get("runAsUser") == 0:
+                add(
+                    f"{label}: container {cname} runs as root",
+                    container_info.get("security_line", container_line),
+                )
+            if kind in _K8S_PROBED and not container.get("livenessProbe"):
+                add(
+                    f"{label}: container {cname} has no livenessProbe",
+                    container_line,
+                )
+            if kind in _K8S_PROBED and not container.get("readinessProbe"):
+                add(
+                    f"{label}: container {cname} has no readinessProbe",
+                    container_line,
+                )
+        for volume in pod.get("volumes") or []:
+            if isinstance(volume, dict) and volume.get("hostPath"):
+                add(
+                    f"{label}: hostPath volume "
+                    f"{volume.get('name', '')} is used",
+                    info["key_lines"].get("hostPath"),
+                )
+    if not resources:
+        raise ValueError("no Kubernetes resources found")
+    issues.sort(key=lambda item: item[0])
+    lines = [
+        f"Kubernetes audit: {len(resources)} resource(s), "
+        f"{len(issues)} issue(s)",
+        "",
+    ]
+    if not issues:
+        lines.append("No issues found.")
+    else:
+        lines.extend(
+            f"  Line {line}: {message}"
+            for line, _severity, message in issues
+        )
+    return "\n".join(lines)
+
+
+_SECRET_PATTERNS = (
+    ("AWS access key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("GitHub token",
+     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,255}\b")),
+    ("GitHub fine-grained token",
+     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,255}\b")),
+    ("GitLab token",
+     re.compile(r"\bglpat-[A-Za-z0-9_-]{20,255}\b")),
+    ("Slack token",
+     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("Stripe live key",
+     re.compile(r"\bsk_live_[0-9A-Za-z]{20,}\b")),
+    ("JWT", re.compile(
+        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
+        r"[A-Za-z0-9_-]{10,}\b"
+    )),
+    ("Private key", re.compile(
+        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----"
+    )),
+)
+_GENERIC_SECRET = re.compile(
+    r"(?i)\b(password|passwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"private[_-]?key)\b\s*[:=]\s*([\"']?)([^\s\"'#]{6,})\2"
+)
+_PRIVATE_KEY_BLOCK = re.compile(
+    r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----.*?"
+    r"-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+    re.DOTALL,
+)
+_SECRET_PLACEHOLDERS = (
+    "example", "changeme", "change_me", "your_", "your-", "placeholder",
+    "redacted", "xxxx", "****", "${", "{{", "<", ">", "todo",
+)
+_NON_SECRET_VALUES = {
+    "password", "passwd", "secret", "token", "required", "optional",
+    "string", "null", "none", "true", "false",
+}
+
+
+def _looks_like_placeholder(value):
+    low = value.lower()
+    return (
+        len(value) < 6
+        or value.startswith("$")
+        or low in _NON_SECRET_VALUES
+        or any(marker in low for marker in _SECRET_PLACEHOLDERS)
+    )
+
+
+def _secret_findings(text):
+    """Secret spans as (line, name, absolute start, end, value)."""
+    findings = []
+    offset = 0
+    for number, line in enumerate(text.splitlines(keepends=True), 1):
+        for name, pattern in _SECRET_PATTERNS:
+            for match in pattern.finditer(line):
+                findings.append(
+                    (number, name, offset + match.start(),
+                     offset + match.end(), match.group())
+                )
+        for match in _GENERIC_SECRET.finditer(line):
+            value = match.group(3)
+            if _looks_like_placeholder(value):
+                continue
+            findings.append(
+                (number, f"Possible {match.group(1)}",
+                 offset + match.start(3), offset + match.end(3), value)
+            )
+        offset += len(line)
+    unique = []
+    seen = set()
+    for item in sorted(findings, key=lambda value: (value[0], value[2])):
+        key = (item[0], item[2], item[3])
+        if key in seen:
+            continue
+        seen.add(key)
+        if any(
+            other[0] == item[0]
+            and other[2] <= item[2] and item[3] <= other[3]
+            and (other[2], other[3]) != (item[2], item[3])
+            for other in findings
+        ):
+            continue
+        unique.append(item)
+    return unique
+
+
+def _mask_preview(value):
+    if len(value) <= 8:
+        return "***"
+    return value[:4] + "…" + value[-2:]
+
+
+def secret_scan_report(text):
+    """Find tokens and passwords without printing them in full."""
+    findings = _secret_findings(text)
+    if not findings:
+        return "Secret scan: no obvious secrets found."
+    lines = [f"Secret scan: {len(findings)} potential secret(s)", ""]
+    for number, name, _start, _end, value in findings:
+        lines.append(f"Line {number}: {name}: {_mask_preview(value)}")
+    lines.extend(
+        ["", "Run “Mask secrets” before sharing the text."]
+    )
+    return "\n".join(lines)
+
+
+def mask_secrets_text(text):
+    """Replace detected secrets and private keys with ***."""
+    spans = [
+        (match.start(), match.end())
+        for match in _PRIVATE_KEY_BLOCK.finditer(text)
+    ]
+    spans.extend(
+        (item[2], item[3]) for item in _secret_findings(text)
+    )
+    if not spans:
+        return text
+    spans.sort()
+    merged = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    parts = []
+    last = 0
+    for start, end in merged:
+        parts.append(text[last:start])
+        parts.append("***")
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def _flatten_config(value, prefix="", result=None):
+    if result is None:
+        result = {}
+    if isinstance(value, dict):
+        for key, item in value.items():
+            name = f"{prefix}.{key}" if prefix else str(key)
+            _flatten_config(item, name, result)
+    elif isinstance(value, list):
+        result[prefix] = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    else:
+        result[prefix] = "" if value is None else str(value)
+    return result
+
+
+def _config_pairs(text):
+    stripped = text.strip()
+    if not stripped:
+        return {}
+    if stripped[0] in "{[":
+        data = json.loads(stripped)
+        if isinstance(data, dict):
+            return _flatten_config(data)
+        return {"value": json.dumps(data, ensure_ascii=False)}
+    lines = [
+        line for line in stripped.splitlines()
+        if line.strip() and not line.strip().startswith(("#", ";"))
+    ]
+    if any(
+        line.strip().startswith("[") and line.strip().endswith("]")
+        for line in lines
+    ):
+        return _ini_pairs(lines)
+    if lines and all("=" in line for line in lines):
+        return dotenv_pairs(stripped)
+    if HAS_YAML:
+        try:
+            data = yaml.safe_load(stripped)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            return _flatten_config(data)
+    return _ini_pairs(lines)
+
+
+def dotenv_pairs(text):
+    """KEY=VALUE pairs from .env text; later duplicates win."""
+    data = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if (
+            len(value) >= 2 and value[0] == value[-1]
+            and value[0] in "\"'"
+        ):
+            value = value[1:-1]
+        if key:
+            data[key] = value
+    return data
+
+
+def _ini_pairs(lines):
+    data = {}
+    section = ""
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            section = stripped[1:-1]
+            continue
+        if "=" in stripped:
+            key, value = stripped.split("=", 1)
+            key = key.strip()
+            if key:
+                name = f"{section}.{key}" if section else key
+                data[name] = value.strip()
+    return data
+
+
+_SECRET_KEY = re.compile(
+    r"(?i)(secret|token|password|passwd|api[_-]?key|private[_-]?key)"
+)
+
+
+def _config_value(key, value):
+    if _SECRET_KEY.search(key):
+        return "***"
+    if len(value) > 80:
+        value = value[:77] + "…"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def config_key_diff(left_text, right_text):
+    """Compare two configs by keys and values (current vs clipboard)."""
+    left = _config_pairs(left_text)
+    right = _config_pairs(right_text)
+    only_left = sorted(set(left) - set(right))
+    only_right = sorted(set(right) - set(left))
+    changed = [
+        key for key in sorted(set(left) & set(right))
+        if left[key] != right[key]
+    ]
+    total = len(set(left) | set(right))
+    if not only_left and not only_right and not changed:
+        return f"Config keys: {total} key(s), no differences."
+    lines = [f"Config key differences: {total} key(s) total"]
+    for label, keys in (
+        ("Only in current", only_left),
+        ("Only in clipboard", only_right),
+    ):
+        if keys:
+            lines.extend(["", f"{label}: {len(keys)}"])
+            for key in keys[:50]:
+                lines.append(f"  {key}")
+            if len(keys) > 50:
+                lines.append(f"  … and {len(keys) - 50} more")
+    if changed:
+        lines.extend(["", f"Changed values: {len(changed)}"])
+        for key in changed[:50]:
+            lines.append(
+                f"  {key}: {_config_value(key, left[key])} → "
+                f"{_config_value(key, right[key])}"
+            )
+        if len(changed) > 50:
+            lines.append(f"  … and {len(changed) - 50} more")
+    return "\n".join(lines)
+
+
+_EMAIL_CANDIDATE = re.compile(
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+)
+
+
+def extract_emails(text):
+    """All unique e-mail addresses in the text, in order of appearance."""
+    found = []
+    seen = set()
+    for match in _EMAIL_CANDIDATE.finditer(text):
+        value = match.group()
+        if value not in seen:
+            seen.add(value)
+            found.append(value)
+    return found
+
+
+# -------------------------------------------------- more network utilities
+
+
+_IPV4_CIDR_CANDIDATE = re.compile(
+    r"\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b"
+)
+_IPV6_CIDR_CANDIDATE = re.compile(
+    r"(?<![\w:])(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}"
+    r"(?:/\d{1,3})?(?![\w:])"
+)
+
+
+def split_network(text, new_prefix):
+    """Split a CIDR network into subnets of the given prefix length."""
+    network = ipaddress.ip_network(text.strip(), strict=False)
+    prefix = int(new_prefix)
+    if prefix < network.prefixlen:
+        raise ValueError("the new prefix must be longer than the current one")
+    if prefix > network.max_prefixlen:
+        raise ValueError(
+            f"the prefix must be at most /{network.max_prefixlen}"
+        )
+    count = 2 ** (prefix - network.prefixlen)
+    if count > 4096:
+        raise ValueError(
+            "too many subnets (more than 4096); choose a shorter prefix"
+        )
+    return [
+        str(subnet) for subnet in network.subnets(new_prefix=prefix)
+    ]
+
+
+def summarize_networks(text):
+    """Collapse IP addresses and networks into the shortest CIDR list."""
+    networks = []
+    for pattern in (_IPV4_CIDR_CANDIDATE, _IPV6_CIDR_CANDIDATE):
+        for match in pattern.finditer(text):
+            try:
+                networks.append(
+                    ipaddress.ip_network(match.group(), strict=False)
+                )
+            except ValueError:
+                continue
+    if not networks:
+        raise ValueError("no IP addresses or CIDR networks found")
+    collapsed = []
+    for version in (4, 6):
+        subset = [item for item in networks if item.version == version]
+        if subset:
+            collapsed.extend(ipaddress.collapse_addresses(subset))
+    return [str(network) for network in collapsed]
+
+
+_MAC_PATTERN = re.compile(
+    r"(?<![0-9a-f])(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}(?![0-9a-f])"
+    r"|(?<![0-9a-f])(?:[0-9a-f]{4}\.){2}[0-9a-f]{4}(?![0-9a-f])",
+    re.IGNORECASE,
+)
+
+
+def _mac_digits(text):
+    digits = re.sub(r"[^0-9A-Fa-f]", "", text)
+    if len(digits) != 12:
+        raise ValueError("a MAC address must contain 12 hex digits")
+    return digits.lower()
+
+
+def _mac_colon(digits):
+    return ":".join(digits[index:index + 2] for index in range(0, 12, 2))
+
+
+def mac_report(text):
+    """Show a MAC address in the common formats."""
+    digits = _mac_digits(text)
+    pairs = [digits[index:index + 2] for index in range(0, 12, 2)]
+    colon = ":".join(pairs)
+    first = int(pairs[0], 16)
+    return "\n".join(
+        [
+            f"Colon: {colon}",
+            f"Dash: {'-'.join(pairs)}",
+            f"Cisco: {''.join(pairs[:2])}.{''.join(pairs[2:4])}."
+            f"{''.join(pairs[4:])}",
+            f"Plain: {digits}",
+            f"Uppercase: {colon.upper()}",
+            f"Multicast: {'yes' if first & 1 else 'no'}",
+            f"Locally administered: {'yes' if first & 2 else 'no'}",
+        ]
+    )
+
+
+def extract_macs(text):
+    """All unique MAC addresses in the text, normalized to aa:bb:cc:dd:ee:ff."""
+    found = []
+    seen = set()
+    for match in _MAC_PATTERN.finditer(text):
+        value = _mac_colon(_mac_digits(match.group()))
+        if value not in seen:
+            seen.add(value)
+            found.append(value)
+    return found
+
+
+def http_status_report(text):
+    """Explain an HTTP status code using the standard library table."""
+    value = text.strip()
+    if not value.isdigit():
+        raise ValueError("expected a numeric HTTP status code")
+    code = int(value)
+    try:
+        status = HTTPStatus(code)
+    except ValueError:
+        raise ValueError(f"unknown HTTP status code: {code}") from None
+    category = {
+        1: "Informational",
+        2: "Success",
+        3: "Redirection",
+        4: "Client error",
+        5: "Server error",
+    }.get(code // 100, "Unknown")
+    return (
+        f"Code: {code}\n"
+        f"Name: {status.phrase}\n"
+        f"Category: {category}\n"
+        f"Description: {status.description}"
+    )
+
+
+def extract_hosts(text):
+    """Host names from all http(s) URLs in the text."""
+    hosts = []
+    seen = set()
+    for url in extract_urls(text):
+        try:
+            host = urlparse(url).hostname
+        except ValueError:
+            host = None
+        if host and host not in seen:
+            seen.add(host)
+            hosts.append(host)
+    return hosts
+
+
+# ------------------------------------------------- more generate utilities
+
+
+def random_hex_token(size=32):
+    return secrets.token_hex(max(1, int(size)))
+
+
+def random_base64_token(size=32):
+    raw = secrets.token_bytes(max(1, int(size)))
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def random_port(low=1024, high=65535):
+    low = max(1, int(low))
+    high = min(65535, int(high))
+    if low > high:
+        raise ValueError("invalid port range")
+    return secrets.randbelow(high - low + 1) + low
+
+
+# ---------------------------------------------------- more hash utilities
+
+
+def hmac_text(text, key, algorithm="sha256"):
+    """Hex HMAC of the text with the given key."""
+    return hmac.new(
+        key.encode("utf-8"), text.encode("utf-8"), algorithm
+    ).hexdigest()
+
+
+# --------------------------------------------------- Linux / POSIX helpers
+
+
+def _symbolic_to_mode(value):
+    mode = 0
+    specs = (
+        (0, "sS", 0o4000),
+        (3, "sS", 0o2000),
+        (6, "tT", 0o1000),
+    )
+    for start, specials, special_mask in specs:
+        group = value[start:start + 3]
+        if group[0] not in ("r", "-") or group[1] not in ("w", "-"):
+            raise ValueError("expected a symbolic mode like rwxr-xr-x")
+        if group[2] not in ("x", "-") and group[2] not in specials:
+            raise ValueError("expected a symbolic mode like rwxr-xr-x")
+        bits = 0
+        if group[0] == "r":
+            bits |= 4
+        if group[1] == "w":
+            bits |= 2
+        if group[2] == "x" or (
+            group[2] in specials and group[2].islower()
+        ):
+            bits |= 1
+        mode |= bits << (6 - start)
+        if group[2] in specials:
+            mode |= special_mask
+    return mode
+
+
+def _mode_to_symbolic(mode):
+    chars = []
+    for shift, special, letter in (
+        (6, 0o4000, "s"),
+        (3, 0o2000, "s"),
+        (0, 0o1000, "t"),
+    ):
+        bits = (mode >> shift) & 0o7
+        chars.append("r" if bits & 4 else "-")
+        chars.append("w" if bits & 2 else "-")
+        if bits & 1:
+            chars.append(letter if mode & special else "x")
+        else:
+            chars.append(letter.upper() if mode & special else "-")
+    return "".join(chars)
+
+
+def chmod_report(text):
+    """Describe a numeric or symbolic chmod mode."""
+    value = text.strip()
+    if not value:
+        raise ValueError("empty value")
+    if re.fullmatch(r"0?[0-7]{3,4}", value):
+        mode = int(value, 8)
+    elif re.fullmatch(r"[rwxstST-]{9}", value):
+        mode = _symbolic_to_mode(value)
+    else:
+        raise ValueError(
+            "expected an octal mode like 755 or a symbolic mode "
+            "like rwxr-xr-x"
+        )
+    symbolic = _mode_to_symbolic(mode)
+
+    def describe(bits):
+        names = []
+        if bits & 4:
+            names.append("read")
+        if bits & 2:
+            names.append("write")
+        if bits & 1:
+            names.append("execute")
+        return ", ".join(names) if names else "none"
+
+    lines = [
+        f"Octal: {mode:o}" if mode <= 0o777 else f"Octal: {mode:04o}",
+        f"Symbolic: {symbolic}",
+        f"Owner: {describe((mode >> 6) & 0o7)}",
+        f"Group: {describe((mode >> 3) & 0o7)}",
+        f"Other: {describe(mode & 0o7)}",
+    ]
+    specials = []
+    if mode & 0o4000:
+        specials.append("setuid")
+    if mode & 0o2000:
+        specials.append("setgid")
+    if mode & 0o1000:
+        specials.append("sticky")
+    lines.append(
+        f"Special: {', '.join(specials) if specials else 'none'}"
+    )
+    return "\n".join(lines)
+
+
+_CRON_MONTHS = {
+    "JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6,
+    "JUL": 7, "AUG": 8, "SEP": 9, "OCT": 10, "NOV": 11, "DEC": 12,
+}
+_CRON_WEEKDAYS = {
+    "SUN": 0, "MON": 1, "TUE": 2, "WED": 3,
+    "THU": 4, "FRI": 5, "SAT": 6,
+}
+_CRON_MACROS = {
+    "@yearly": "0 0 1 1 *",
+    "@annually": "0 0 1 1 *",
+    "@monthly": "0 0 1 * *",
+    "@weekly": "0 0 * * 0",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@hourly": "0 * * * *",
+}
+
+
+def _cron_token_value(token, names):
+    upper = token.upper()
+    if upper.isdigit():
+        return int(upper)
+    if names and upper in names:
+        return names[upper]
+    raise ValueError(f"invalid value: {token}")
+
+
+def _cron_values(field, low, high, names=None):
+    values = set()
+    for part in field.upper().split(","):
+        if not part:
+            raise ValueError("empty cron field item")
+        step = 1
+        stepwise = False
+        if "/" in part:
+            base, step_text = part.split("/", 1)
+            step = int(step_text)
+            if step <= 0:
+                raise ValueError("cron step must be positive")
+            stepwise = True
+        else:
+            base = part
+        if base in ("*", "?"):
+            start, end = low, high
+        elif "-" in base:
+            start_text, end_text = base.split("-", 1)
+            start = _cron_token_value(start_text, names)
+            end = _cron_token_value(end_text, names)
+        else:
+            start = _cron_token_value(base, names)
+            end = high if stepwise else start
+        if start < low or end > high or start > end:
+            raise ValueError(f"value out of range {low}-{high}: {part}")
+        values.update(range(start, end + 1, step))
+    return sorted(values)
+
+
+def cron_report(text):
+    """Check a five-field cron expression and list the matching values."""
+    original = text.strip()
+    macro = original.lower() if original.lower() in _CRON_MACROS else ""
+    expression = _CRON_MACROS.get(macro, original)
+    parts = expression.split()
+    if len(parts) != 5:
+        raise ValueError("expected 5 fields: minute hour day month weekday")
+    specs = (
+        ("Minute", parts[0], 0, 59, None),
+        ("Hour", parts[1], 0, 23, None),
+        ("Day of month", parts[2], 1, 31, None),
+        ("Month", parts[3], 1, 12, _CRON_MONTHS),
+        ("Weekday", parts[4], 0, 7, _CRON_WEEKDAYS),
+    )
+    lines = []
+    if macro:
+        lines.append(f"Macro: {macro}")
+    lines.append(f"Expression: {expression}")
+    for label, field, low, high, names in specs:
+        numbers = _cron_values(field, low, high, names)
+        if label == "Weekday":
+            numbers = sorted({0 if value == 7 else value for value in numbers})
+        lines.append(f"{label}: {', '.join(str(value) for value in numbers)}")
+    return "\n".join(lines)
+
+
+
+# Tokens used for the word level comparison inside a changed line.
+_WORD_TOKEN = re.compile(r"\w+|\s+|[^\w\s]", re.UNICODE)
+
+
+def _word_ranges(old_line, new_line):
+    """Character ranges of the tokens that differ between two lines."""
+    old_tokens = [
+        (match.start(), match.end(), match.group())
+        for match in _WORD_TOKEN.finditer(old_line)
+    ]
+    new_tokens = [
+        (match.start(), match.end(), match.group())
+        for match in _WORD_TOKEN.finditer(new_line)
+    ]
+    matcher = difflib.SequenceMatcher(
+        None,
+        [token[2] for token in old_tokens],
+        [token[2] for token in new_tokens],
+        autojunk=False,
+    )
+    old_ranges = []
+    new_ranges = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            continue
+        old_ranges.extend(
+            (old_tokens[index][0], old_tokens[index][1])
+            for index in range(i1, i2)
+        )
+        new_ranges.extend(
+            (new_tokens[index][0], new_tokens[index][1])
+            for index in range(j1, j2)
+        )
+    # If nearly the whole line differs, the line colour already says it.
+    if sum(end - start for start, end in old_ranges) >= len(old_line.strip()):
+        old_ranges = []
+    if sum(end - start for start, end in new_ranges) >= len(new_line.strip()):
+        new_ranges = []
+    return old_ranges, new_ranges
+
+
+def compare_lines(old_lines, new_lines):
+    """Line and word level comparison of two texts split into lines.
+
+    Returns a dict:
+      "old_marks" / "new_marks" — {line index: "modified" | "removed" | "added"}
+      "old_words" / "new_words" — {line index: [(start, end), …]}
+      "stats" — {"modified": n, "added": n, "removed": n}
+      "rows" — aligned rows for the side-by-side view
+    """
+    old_marks = {}
+    new_marks = {}
+    old_words = {}
+    new_words = {}
+    stats = {"modified": 0, "added": 0, "removed": 0}
+    rows = []
+
+    def add_row(kind, old_no, new_no, old_text="", new_text="",
+                old_word_marks=(), new_word_marks=()):
+        rows.append(
+            {
+                "kind": kind,
+                "old_no": old_no,
+                "new_no": new_no,
+                "old": old_text,
+                "new": new_text,
+                "old_words": list(old_word_marks),
+                "new_words": list(new_word_marks),
+            }
+        )
+
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                add_row(
+                    "same",
+                    i1 + offset + 1,
+                    j1 + offset + 1,
+                    old_lines[i1 + offset],
+                    new_lines[j1 + offset],
+                )
+            continue
+        # Changed blocks: pair the lines up first, the rest is added/removed.
+        paired = min(i2 - i1, j2 - j1) if tag == "replace" else 0
+        for offset in range(paired):
+            old_index = i1 + offset
+            new_index = j1 + offset
+            if old_lines[old_index] == new_lines[new_index]:
+                add_row(
+                    "same",
+                    old_index + 1,
+                    new_index + 1,
+                    old_lines[old_index],
+                    new_lines[new_index],
+                )
+                continue
+            old_word_marks, new_word_marks = _word_ranges(
+                old_lines[old_index], new_lines[new_index]
+            )
+            old_marks[old_index] = "modified"
+            new_marks[new_index] = "modified"
+            old_words[old_index] = old_word_marks
+            new_words[new_index] = new_word_marks
+            stats["modified"] += 1
+            add_row(
+                "modified",
+                old_index + 1,
+                new_index + 1,
+                old_lines[old_index],
+                new_lines[new_index],
+                old_word_marks,
+                new_word_marks,
+            )
+        for old_index in range(i1 + paired, i2):
+            old_marks[old_index] = "removed"
+            stats["removed"] += 1
+            add_row("removed", old_index + 1, None, old_lines[old_index])
+        for new_index in range(j1 + paired, j2):
+            new_marks[new_index] = "added"
+            stats["added"] += 1
+            add_row("added", None, new_index + 1, new_text=new_lines[new_index])
+
+    return {
+        "old_marks": old_marks,
+        "new_marks": new_marks,
+        "old_words": old_words,
+        "new_words": new_words,
+        "stats": stats,
+        "rows": rows,
+    }
+
+
+def compare_texts(old_text, new_text):
+    """Same as compare_lines, but for whole texts."""
+    return compare_lines(
+        (old_text or "").splitlines(), (new_text or "").splitlines()
+    )
+
+
+def diff_view_palette(dark):
+    """Row colours of the side-by-side diff for the current theme."""
+    if dark:
+        return {
+            "modified": "#4a3f14",
+            "added": "#1f4a26",
+            "removed": "#512525",
+            "empty": "#262626",
+            "ln": "#2b2b2b",
+            "word": "#ffab5e",
+        }
+    return {
+        "modified": "#ffe9a0",
+        "added": "#d5f0d5",
+        "removed": "#f9d2d2",
+        "empty": "#eeeeee",
+        "ln": "#f4f4f4",
+        "word": "#ffab5e",
+    }
+
+
+def _marked_html(text, ranges, colors):
+    """HTML-escaped text with the changed fragments wrapped in a span."""
+    text = (text or "").replace("\t", "    ")
+    if not ranges:
+        return html.escape(text) or "&nbsp;"
+    parts = []
+    position = 0
+    for start, end in sorted(ranges):
+        start = max(position, min(int(start), len(text)))
+        end = max(position, min(int(end), len(text)))
+        if end <= start:
+            continue
+        if start > position:
+            parts.append(html.escape(text[position:start]))
+        parts.append(
+            f'<span style="background:{colors["word"]};color:#111111">'
+            f"{html.escape(text[start:end])}</span>"
+        )
+        position = end
+    if position < len(text):
+        parts.append(html.escape(text[position:]))
+    return "".join(parts) or "&nbsp;"
+
+
+def render_diff_html(rows, palette, dark, alpha=1.0, titles=()):
+    """Self-contained HTML document with the side-by-side diff table."""
+    colors = diff_view_palette(dark)
+    body_bg = "transparent" if alpha < 0.999 else palette["bg"]
+    left_title = html.escape(titles[0] if titles else "")
+    right_title = html.escape(titles[1] if len(titles) > 1 else "")
+    header = ""
+    if left_title or right_title:
+        header = (
+            f'<tr><th colspan="2" class="head">{left_title}</th>'
+            f'<th colspan="2" class="head">{right_title}</th></tr>'
+        )
+    body_rows = []
+    for row in rows:
+        kind = row["kind"]
+        has_old = row["old_no"] is not None
+        has_new = row["new_no"] is not None
+        old_number = row["old_no"] if has_old else ""
+        new_number = row["new_no"] if has_new else ""
+        if has_old:
+            old_code = _marked_html(row["old"], row.get("old_words"), colors)
+            old_classes = "code old"
+        else:
+            old_code = "&nbsp;"
+            old_classes = "empty"
+        if has_new:
+            new_code = _marked_html(row["new"], row.get("new_words"), colors)
+            new_classes = "code new"
+        else:
+            new_code = "&nbsp;"
+            new_classes = "empty"
+        body_rows.append(
+            f'<tr class="{kind}">'
+            f'<td class="ln">{old_number}</td>'
+            f'<td class="{old_classes}">{old_code}</td>'
+            f'<td class="ln">{new_number}</td>'
+            f'<td class="{new_classes}">{new_code}</td>'
+            f"</tr>"
+        )
+    if not body_rows:
+        body_rows.append(
+            '<tr class="same"><td class="ln"></td>'
+            '<td class="code old">&nbsp;</td>'
+            '<td class="ln"></td><td class="code new">&nbsp;</td></tr>'
+        )
+    mono = (
+        '"Cascadia Code", "Consolas", "Menlo", "DejaVu Sans Mono", monospace'
+    )
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+body {{
+    background-color: {body_bg};
+    color: {palette['fg']};
+    font-family: "Segoe UI", Ubuntu, Cantarell, "Helvetica Neue", Arial, sans-serif;
+    font-size: 11pt;
+    margin: 14px 18px 32px 18px;
+}}
+table.diff {{
+    border-collapse: collapse;
+    width: 100%;
+    font-family: {mono};
+    font-size: 10.5pt;
+}}
+table.diff th.head {{
+    background-color: {palette['table_head']};
+    color: {palette['fg']};
+    padding: 4px 8px;
+    text-align: left;
+    font-weight: bold;
+}}
+table.diff td {{ padding: 1px 8px; vertical-align: top; }}
+td.ln {{
+    background-color: {colors['ln']};
+    color: {palette['muted']};
+    text-align: right;
+    width: 3em;
+}}
+td.code {{ color: {palette['fg']}; }}
+tr.modified td.code {{ background-color: {colors['modified']}; }}
+tr.added td.code.new {{ background-color: {colors['added']}; }}
+tr.removed td.code.old {{ background-color: {colors['removed']}; }}
+td.empty {{ background-color: {colors['empty']}; }}
+</style>
+</head>
+<body>
+<table class="diff" border="1" cellspacing="0" cellpadding="0">
+{header}
+{"".join(body_rows)}
+</table>
+</body>
+</html>"""
+
+
+# ---------------------------------------------------------------- encryption
+
+ENCRYPTION_ITERATIONS = 200_000
+
+
+def derive_encryption_key(password, salt_b64):
+    """Fernet key from a password and a per-tab salt (PBKDF2-HMAC-SHA256)."""
+    salt = base64.b64decode(salt_b64)
+    raw = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt, ENCRYPTION_ITERATIONS
+    )
+    return base64.urlsafe_b64encode(raw)
+
+
+def encrypt_text(text, password):
+    """Encrypt text with a fresh salt; returns a JSON-serialisable payload."""
+    if not HAS_CRYPTOGRAPHY:
+        raise RuntimeError("cryptography is not installed")
+    salt_b64 = base64.b64encode(os.urandom(16)).decode("ascii")
+    key = derive_encryption_key(password, salt_b64)
+    token = Fernet(key).encrypt(text.encode("utf-8")).decode("ascii")
+    return {"salt": salt_b64, "token": token}
+
+
+def decrypt_text(payload, password):
+    """Decrypt a payload created by encrypt_text; raises on a wrong password."""
+    if not HAS_CRYPTOGRAPHY:
+        raise RuntimeError("cryptography is not installed")
+    key = derive_encryption_key(password, payload["salt"])
+    return Fernet(key).decrypt(payload["token"].encode("ascii")).decode("utf-8")
+
+
+REGEX_TEMPLATES = [
+    ("Email", r"[\w.+-]+@[\w-]+\.[\w.-]+"),
+    ("IPv4", r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
+    ("URL", r"https?://[^\s\"']+"),
+    (
+        "UUID",
+        r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}"
+        r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
+    ),
+    ("ISO date", r"\b\d{4}-\d{2}-\d{2}\b"),
+    ("Number", r"\b\d+(?:\.\d+)?\b"),
+]
+
 TAB_COLORS = [
     "#4a90e2",  # blue
     "#50c878",  # green
@@ -351,6 +4091,8 @@ def config_dir():
 CONFIG_DIR = config_dir()
 DATA_FILE = CONFIG_DIR / "notes.json"
 SCREENSHOTS_DIR = CONFIG_DIR / "screenshots"
+SNAPSHOTS_DIR = CONFIG_DIR / "snapshots"
+SNAPSHOT_LIMIT = 20
 SCREENSHOT_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
 
 
@@ -422,25 +4164,25 @@ def editor_palette(dark):
     """Interface and editor colours for the selected theme."""
     if dark:
         return {
-            "window": "#1e1e1e",
-            "header": "#2b2b2b",
-            "base": "#262626",
-            "text": "#f7f7f7",
-            "muted": "#b0afac",
-            "border": "#3d3d3d",
-            "accent": "#3584e4",
-            "current_line": "#2f2f2f",
-            "menu_bg": "#242424",
+            "window": "#161618",
+            "header": "#1f1f23",
+            "base": "#1b1b1f",
+            "text": "#f4f4f5",
+            "muted": "#a1a1aa",
+            "border": "#303036",
+            "accent": "#5b8cff",
+            "current_line": "#23232a",
+            "menu_bg": "#1f1f23",
         }
     return {
-        "window": "#f6f5f4",
-        "header": "#f2f2f2",
+        "window": "#f5f5f7",
+        "header": "#ffffff",
         "base": "#ffffff",
-        "text": "#111111",
-        "muted": "#5e5c64",
-        "border": "#d0d0d0",
-        "accent": "#1c71d8",
-        "current_line": "#f0f5fc",
+        "text": "#18181b",
+        "muted": "#71717a",
+        "border": "#e4e4e7",
+        "accent": "#2563eb",
+        "current_line": "#eff4ff",
         "menu_bg": "#ffffff",
     }
 
@@ -491,142 +4233,139 @@ def qcolor_with_alpha(color, alpha=1.0):
     return qcolor
 
 
-def app_stylesheet(p, alpha=1.0):
-    """Common style for the window and widgets under the current theme.
+def blend_color(color1, color2, amount):
+    """Mix two colours: 0 returns the first one, 1 returns the second."""
+    first = QColor(color1)
+    second = QColor(color2)
+    if not first.isValid() or not second.isValid():
+        return color1
+    amount = max(0.0, min(1.0, amount))
+    return QColor(
+        round(first.red() * (1 - amount) + second.red() * amount),
+        round(first.green() * (1 - amount) + second.green() * amount),
+        round(first.blue() * (1 - amount) + second.blue() * amount),
+    ).name()
 
-    At alpha < 1 only the window itself paints the background (rgba), while inner
-    surfaces are transparent. The background shows through, but the text stays
-    fully opaque.
-    """
-    if alpha >= 0.999:
-        return f"""
-    QMainWindow, QWidget {{ background-color: {p['window']}; color: {p['text']}; }}
-    QMenuBar {{ background-color: {p['header']}; color: {p['text']}; }}
-    QMenuBar::item:selected {{ background-color: {p['accent']}; color: #ffffff; }}
-    QMenu {{ background-color: {p['menu_bg']}; color: {p['text']}; border: 1px solid {p['border']}; }}
-    QMenu::item:selected {{ background-color: {p['accent']}; color: #ffffff; }}
-    QLabel {{ background: transparent; color: {p['text']}; }}
-    QLineEdit, QComboBox, QSpinBox {{
-        background-color: {p['base']}; color: {p['text']};
-        border: 1px solid {p['border']}; border-radius: 5px;
-        padding: 3px 7px; min-height: 22px;
-    }}
-    QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {p['accent']}; }}
-    QCheckBox {{ background: transparent; color: {p['text']}; spacing: 5px; }}
-    QListWidget {{
-        background-color: {p['base']}; color: {p['text']};
-        border: 1px solid {p['border']}; border-radius: 5px;
-    }}
-    QListWidget::item:selected {{ background-color: {p['accent']}; color: #ffffff; }}
-    QComboBox QAbstractItemView {{
-        background-color: {p['base']}; color: {p['text']};
-        selection-background-color: {p['accent']}; selection-color: #ffffff;
-    }}
-    QPushButton, QToolButton {{
-        background-color: {p['header']}; color: {p['text']};
-        border: 1px solid {p['border']}; border-radius: 6px;
-        padding: 4px 11px; min-height: 24px;
-    }}
-    QPushButton:hover, QToolButton:hover {{ background-color: {p['border']}; }}
-    QPushButton:pressed, QToolButton:pressed {{ background-color: {p['accent']}; color: #ffffff; }}
-    QPushButton:checked, QToolButton:checked {{ background-color: {p['accent']}; color: #ffffff; }}
-    QLineEdit QToolButton {{
-        background: transparent; border: none; padding: 0;
-        margin: 0; min-width: 0; min-height: 0;
-    }}
-    QTabWidget::pane {{ border: 1px solid {p['border']}; top: -1px; }}
-    QTabBar {{ background: transparent; }}
-    QTabBar::close-button {{ background: transparent; image: none; }}
-    QSplitter::handle {{ background-color: {p['border']}; }}
-    QSplitter::handle:horizontal {{ width: 4px; }}
-    QSplitter::handle:vertical {{ height: 4px; }}
-    QSplitter::handle:hover {{ background-color: {p['accent']}; }}
-    QTextBrowser {{
-        background-color: {p['base']}; color: {p['text']};
-        border: 1px solid {p['border']};
-    }}
-    QStatusBar {{ background-color: {p['window']}; color: {p['muted']}; }}
-    QScrollBar:vertical {{ background-color: {p['window']}; width: 12px; margin: 0; }}
-    QScrollBar::handle:vertical {{
-        background-color: {p['border']}; border-radius: 5px; min-height: 24px;
-    }}
-    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-    QScrollBar:horizontal {{ background-color: {p['window']}; height: 12px; margin: 0; }}
-    QScrollBar::handle:horizontal {{
-        background-color: {p['border']}; border-radius: 5px; min-width: 24px;
-    }}
-    QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
-    QToolTip {{
-        background-color: {p['header']}; color: {p['text']};
-        border: 1px solid {p['border']}; padding: 3px 6px;
-    }}
-    """
 
-    # Translucent variant: the window fills the background with alpha in paintEvent,
-    # containers are transparent, and scroll areas get a backing colour.
+def app_stylesheet(p, alpha=1.0, compact=False):
+    """Flat modern style for the window and widgets under the current theme.
+
+    At alpha < 1 only the window itself paints the background (rgba), while
+    inner surfaces are transparent so the desktop can show through.
+    """
+    opaque = alpha >= 0.999
+    window = p["window"] if opaque else "transparent"
+    header = p["header"] if opaque else "transparent"
     base = css_color(p["base"], alpha)
-    header = css_color(p["header"], alpha)
     border = css_color(p["border"], alpha)
+    soft_border = css_color(blend_color(p["border"], p["window"], 0.45), alpha)
+    hover = css_color(blend_color(p["header"], p["text"], 0.09), alpha)
+    pressed = css_color(blend_color(p["header"], p["text"], 0.16), alpha)
+    scroll_track = p["window"] if opaque else "transparent"
+    button_padding = "2px 7px" if compact else "4px 10px"
+    button_height = "20px" if compact else "24px"
+    tab_padding = "3px 10px" if compact else "6px 12px"
+    tab_height = "18px" if compact else "24px"
     return f"""
-    QWidget {{ background: transparent; color: {p['text']}; }}
-    QMenuBar {{ background: transparent; color: {p['text']}; }}
-    QMenuBar::item:selected {{ background-color: {p['accent']}; color: #ffffff; }}
-    QMenu {{ background-color: {p['menu_bg']}; color: {p['text']}; border: 1px solid {p['border']}; }}
+    QMainWindow, QWidget {{ background-color: {window}; color: {p['text']}; }}
+    QMenuBar {{
+        background-color: {header}; color: {p['text']};
+        border-bottom: 1px solid {soft_border}; padding: 2px 4px;
+    }}
+    QMenuBar::item {{ background: transparent; padding: 5px 9px; border-radius: 6px; }}
+    QMenuBar::item:selected {{ background-color: {hover}; color: {p['text']}; }}
+    QMenu {{
+        background-color: {p['menu_bg']}; color: {p['text']};
+        border: 1px solid {soft_border}; border-radius: 10px; padding: 5px;
+    }}
+    QMenu::item {{ padding: 6px 16px 6px 12px; border-radius: 6px; }}
     QMenu::item:selected {{ background-color: {p['accent']}; color: #ffffff; }}
+    QMenu::separator {{ height: 1px; background-color: {soft_border}; margin: 4px 8px; }}
     QLabel {{ background: transparent; color: {p['text']}; }}
     QLineEdit, QComboBox, QSpinBox {{
         background-color: {base}; color: {p['text']};
-        border: 1px solid {p['border']}; border-radius: 5px;
-        padding: 3px 7px; min-height: 22px;
-    }}
-    QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {p['accent']}; }}
-    QCheckBox {{ background: transparent; color: {p['text']}; spacing: 5px; }}
-    QListWidget {{
-        background-color: {base}; color: {p['text']};
-        border: 1px solid {p['border']}; border-radius: 5px;
-    }}
-    QListWidget::item:selected {{ background-color: {p['accent']}; color: #ffffff; }}
-    QComboBox QAbstractItemView {{
-        background-color: {p['base']}; color: {p['text']};
+        border: 1px solid {soft_border}; border-radius: 8px;
+        padding: 4px 9px; min-height: 22px;
         selection-background-color: {p['accent']}; selection-color: #ffffff;
     }}
-    QPushButton, QToolButton {{
-        background-color: {header}; color: {p['text']};
-        border: 1px solid {p['border']}; border-radius: 6px;
-        padding: 4px 11px; min-height: 24px;
+    QLineEdit:hover, QComboBox:hover, QSpinBox:hover {{ border-color: {border}; }}
+    QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {p['accent']}; }}
+    QComboBox::drop-down {{ border: none; width: 22px; }}
+    QComboBox QAbstractItemView {{
+        background-color: {p['menu_bg']}; color: {p['text']};
+        border: 1px solid {soft_border}; border-radius: 8px; padding: 4px;
+        selection-background-color: {p['accent']}; selection-color: #ffffff;
+        outline: 0;
     }}
-    QPushButton:hover, QToolButton:hover {{ background-color: {border}; }}
-    QPushButton:pressed, QToolButton:pressed {{ background-color: {p['accent']}; color: #ffffff; }}
-    QPushButton:checked, QToolButton:checked {{ background-color: {p['accent']}; color: #ffffff; }}
+    QCheckBox {{ background: transparent; color: {p['text']}; spacing: 7px; }}
+    QListWidget {{
+        background-color: {base}; color: {p['text']};
+        border: 1px solid {soft_border}; border-radius: 8px; padding: 4px;
+    }}
+    QListWidget::item {{ padding: 4px 6px; border-radius: 5px; }}
+    QListWidget::item:selected {{ background-color: {p['accent']}; color: #ffffff; }}
+    QPushButton, QToolButton {{
+        background-color: transparent; color: {p['text']};
+        border: 1px solid transparent; border-radius: 8px;
+        padding: {button_padding}; min-height: {button_height};
+    }}
+    QPushButton:hover, QToolButton:hover {{ background-color: {hover}; }}
+    QPushButton:pressed, QToolButton:pressed {{ background-color: {pressed}; }}
+    QPushButton:checked, QToolButton:checked {{
+        background-color: {p['accent']}; color: #ffffff; border-color: {p['accent']};
+    }}
+    QPushButton:default {{ border-color: {p['accent']}; }}
     QLineEdit QToolButton {{
         background: transparent; border: none; padding: 0;
         margin: 0; min-width: 0; min-height: 0;
     }}
-    QTabWidget::pane {{ border: 1px solid {p['border']}; top: -1px; }}
+    QWidget#TopPanel {{
+        background-color: {header}; border-bottom: 1px solid {soft_border};
+    }}
+    QWidget#SearchPanel {{
+        background-color: {header}; border-bottom: 1px solid {soft_border};
+    }}
+    QTabWidget::pane {{ border: none; background: transparent; }}
     QTabBar {{ background: transparent; }}
+    QTabBar::tab {{
+        background: transparent; border: none;
+        padding: {tab_padding}; min-height: {tab_height};
+    }}
     QTabBar::close-button {{ background: transparent; image: none; }}
-    QSplitter::handle {{ background-color: {border}; }}
-    QSplitter::handle:horizontal {{ width: 4px; }}
-    QSplitter::handle:vertical {{ height: 4px; }}
+    QSplitter::handle {{ background-color: {soft_border}; }}
+    QSplitter::handle:horizontal {{ width: 3px; }}
+    QSplitter::handle:vertical {{ height: 3px; }}
     QSplitter::handle:hover {{ background-color: {p['accent']}; }}
     QTextBrowser {{
         background-color: {base}; color: {p['text']};
-        border: 1px solid {p['border']};
+        border: 1px solid {soft_border}; border-radius: 8px; padding: 4px;
     }}
-    QStatusBar {{ background: transparent; color: {p['muted']}; }}
-    QScrollBar:vertical {{ background: transparent; width: 12px; margin: 0; }}
+    QStatusBar {{
+        background-color: {header}; color: {p['muted']};
+        border-top: 1px solid {soft_border};
+    }}
+    QStatusBar::item {{ border: none; }}
+    QStatusBar QLabel {{ color: {p['muted']}; }}
+    QScrollBar:vertical {{
+        background-color: {scroll_track}; width: 10px; margin: 2px 1px 2px 0;
+    }}
     QScrollBar::handle:vertical {{
-        background-color: {border}; border-radius: 5px; min-height: 24px;
+        background-color: {border}; border-radius: 4px; min-height: 28px;
     }}
+    QScrollBar::handle:vertical:hover {{ background-color: {p['accent']}; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-    QScrollBar:horizontal {{ background: transparent; height: 12px; margin: 0; }}
-    QScrollBar::handle:horizontal {{
-        background-color: {border}; border-radius: 5px; min-width: 24px;
+    QScrollBar:horizontal {{
+        background-color: {scroll_track}; height: 10px; margin: 0 2px 1px 2px;
     }}
+    QScrollBar::handle:horizontal {{
+        background-color: {border}; border-radius: 4px; min-width: 28px;
+    }}
+    QScrollBar::handle:horizontal:hover {{ background-color: {p['accent']}; }}
     QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+    QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
     QToolTip {{
-        background-color: {p['header']}; color: {p['text']};
-        border: 1px solid {p['border']}; padding: 3px 6px;
+        background-color: {p['menu_bg']}; color: {p['text']};
+        border: 1px solid {soft_border}; border-radius: 8px; padding: 5px 8px;
     }}
     """
 
@@ -650,9 +4389,11 @@ def contrast_color(color):
     return QColor("#111111") if luminance > 150 else QColor("#ffffff")
 
 
-def build_palette(dark):
+def build_palette(dark, accent=None):
     """Application palette so system widgets match the theme too."""
     colors = editor_palette(dark)
+    if accent and QColor(accent).isValid():
+        colors["accent"] = accent
     palette = QPalette()
     palette.setColor(QPalette.ColorRole.Window, QColor(colors["window"]))
     palette.setColor(QPalette.ColorRole.WindowText, QColor(colors["text"]))
@@ -771,6 +4512,114 @@ img {{ max-width: 100%; }}
 
 
 # ------------------------------------------------------ syntax highlighting
+
+
+def _leading_whitespace(line):
+    """The run of spaces and tabs at the start of a line."""
+    stripped = line.lstrip(" \t")
+    return line[:len(line) - len(stripped)]
+
+
+def _makefile_indentation_issues(lines):
+    """Space-indented recipe lines in a Makefile (make requires tabs)."""
+    issues = []
+    rule = re.compile(r"^[^\s:#][^:=]*:(?!=)")
+    in_recipe = False
+    for number, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if line.startswith("\t"):
+            in_recipe = True
+            continue
+        indent = _leading_whitespace(line)
+        if in_recipe and indent.startswith(" ") and not line.startswith("\t"):
+            issues.append(
+                (
+                    number,
+                    0,
+                    len(indent),
+                    tr('Makefile recipe lines must start with a tab'),
+                )
+            )
+        in_recipe = bool(rule.match(line)) or (
+            in_recipe and line.rstrip().endswith("\\")
+        )
+    return issues
+
+
+def indentation_issues(text, language=""):
+    """Indentation problems as (line, start, end, message) tuples.
+
+    ``line`` is 1-based, ``start``/``end`` are 0-based columns.  The checks
+    are intentionally conservative: mixed tabs and spaces are reported for
+    every language, tabs in YAML indentation and malformed Python/Makefile
+    indentation are reported for those languages, and YAML parse errors are
+    shown because bad indentation usually breaks the document.
+    """
+    language = (language or "").lower()
+    lines = text.splitlines()
+    issues = {}
+
+    for number, line in enumerate(lines, 1):
+        indent = _leading_whitespace(line)
+        if not indent:
+            continue
+        if " " in indent and "\t" in indent:
+            issues[(number, 0)] = (
+                number,
+                0,
+                len(indent),
+                tr('Mixed tabs and spaces in indentation'),
+            )
+        elif language in ("yaml", "yml") and "\t" in indent:
+            issues[(number, 0)] = (
+                number,
+                0,
+                len(indent),
+                tr('Tabs are not allowed for indentation in YAML'),
+            )
+
+    if language == "python":
+        try:
+            list(tokenize.generate_tokens(io.StringIO(text).readline))
+        except IndentationError as exc:
+            lineno = max(1, int(getattr(exc, "lineno", 1) or 1))
+            line_text = lines[lineno - 1] if lineno <= len(lines) else ""
+            indent = _leading_whitespace(line_text)
+            issues[(lineno, 0)] = (
+                lineno,
+                0,
+                max(1, len(indent)),
+                trf('Python indentation error: {error}', error=exc.msg),
+            )
+        except tokenize.TokenError:
+            # Unclosed brackets/strings are syntax errors, not indentation.
+            pass
+    elif language in ("yaml", "yml") and HAS_YAML and len(text) <= 200_000:
+        try:
+            for _document in yaml.compose_all(text):
+                pass
+        except yaml.MarkedYAMLError as exc:
+            mark = exc.problem_mark or exc.context_mark
+            if mark is not None:
+                lineno = mark.line + 1
+                line_text = lines[lineno - 1] if lineno <= len(lines) else ""
+                indent = _leading_whitespace(line_text)
+                issues[(lineno, 0)] = (
+                    lineno,
+                    0,
+                    max(1, len(indent), mark.column + 1),
+                    trf(
+                        'YAML error: {error}',
+                        error=exc.problem or exc.context or tr('syntax error'),
+                    ),
+                )
+    elif language == "make":
+        for issue in _makefile_indentation_issues(lines):
+            issues[(issue[0], issue[1])] = issue
+
+    return [issues[key] for key in sorted(issues)]
 
 
 def build_token_formats(style_name):
@@ -900,6 +4749,9 @@ class CodeEditor(QPlainTextEdit):
         self.image_paste_handler = None
         self.zoom_handler = None
         self._search_selections = []
+        self._diff_selections = []
+        self._lint_selections = []
+        self._issue_selections = []
         self.line_number_area = LineNumberArea(self)
         self.setFont(font)
         # Long lines wrap by default (otherwise the text drifts to the right).
@@ -971,6 +4823,177 @@ class CodeEditor(QPlainTextEdit):
         self._search_selections = []
         self.highlight_current_line()
 
+    def diff_palette(self):
+        """Line colours for the current theme background."""
+        base = QColor(self.theme_colors.get("base", "#ffffff"))
+        luminance = (
+            0.299 * base.red() + 0.587 * base.green() + 0.114 * base.blue()
+        )
+        if luminance >= 128:
+            return {
+                "modified": "#ffe9a0",
+                "added": "#cde9cd",
+                "removed": "#f8c9c9",
+            }
+        return {
+            "modified": "#5b4a12",
+            "added": "#244d28",
+            "removed": "#5a2a2a",
+        }
+
+    def set_diff_marks(self, marks, word_marks=None):
+        """Highlight lines that differ from the other pane.
+
+        marks: {line: "modified" | "added" | "removed"}
+        word_marks: {line: [(start, end), …]} — changed fragments inside a line.
+        """
+        palette = self.diff_palette()
+        document = self.document()
+        limit = max(0, document.characterCount() - 1)
+        selections = []
+
+        def line_selection(block, color):
+            selection = QTextEdit.ExtraSelection()
+            selection.format.setBackground(QColor(color))
+            selection.format.setProperty(
+                QTextFormat.Property.FullWidthSelection, True
+            )
+            cursor = QTextCursor(document)
+            start = block.position()
+            # The block's own separator paints the whole row; the previous
+            # line's separator must not be included or that line glows too.
+            end = start + max(1, block.length())
+            cursor.setPosition(min(start, limit))
+            cursor.setPosition(min(end, limit), QTextCursor.MoveMode.KeepAnchor)
+            selection.cursor = cursor
+            return selection
+
+        for number, kind in sorted(marks.items()):
+            block = document.findBlockByNumber(int(number))
+            if not block.isValid():
+                continue
+            selections.append(
+                line_selection(block, palette.get(kind, palette["modified"]))
+            )
+
+        for number, ranges in sorted((word_marks or {}).items()):
+            block = document.findBlockByNumber(int(number))
+            if not block.isValid() or not ranges:
+                continue
+            base = block.position()
+            for start, end in sorted(ranges):
+                start = max(0, min(int(start), len(block.text())))
+                end = max(0, min(int(end), len(block.text())))
+                if end <= start:
+                    continue
+                selection = QTextEdit.ExtraSelection()
+                selection.format.setBackground(QColor(DIFF_WORD_COLOR))
+                selection.format.setForeground(QColor("#111111"))
+                cursor = QTextCursor(document)
+                cursor.setPosition(min(base + start, limit))
+                cursor.setPosition(
+                    min(base + end, limit), QTextCursor.MoveMode.KeepAnchor
+                )
+                selection.cursor = cursor
+                selections.append(selection)
+
+        self._diff_selections = selections
+        self.highlight_current_line()
+
+    def clear_diff_selections(self):
+        if not self._diff_selections:
+            return
+        self._diff_selections = []
+        self.highlight_current_line()
+
+    def set_lint_marks(self, issues):
+        """Mark indentation problems with a red wave and a tooltip."""
+        palette = self.diff_palette()
+        background = QColor(palette["removed"])
+        background.setAlpha(150)
+        underline = QColor("#e53935")
+        document = self.document()
+        limit = max(0, document.characterCount() - 1)
+        selections = []
+        for line, start, end, message in issues:
+            block = document.findBlockByNumber(int(line) - 1)
+            if not block.isValid():
+                continue
+            length = len(block.text())
+            if length <= 0:
+                continue
+            start = max(0, min(int(start), length - 1))
+            end = max(start + 1, min(int(end), length))
+            cursor = QTextCursor(document)
+            cursor.setPosition(min(block.position() + start, limit))
+            cursor.setPosition(
+                min(block.position() + end, limit),
+                QTextCursor.MoveMode.KeepAnchor,
+            )
+            selection = QTextEdit.ExtraSelection()
+            selection.format.setBackground(background)
+            selection.format.setUnderlineStyle(
+                QTextCharFormat.UnderlineStyle.WaveUnderline
+            )
+            selection.format.setUnderlineColor(underline)
+            selection.format.setToolTip(str(message))
+            selection.cursor = cursor
+            selections.append(selection)
+        self._lint_selections = selections
+        self.highlight_current_line()
+
+    def clear_lint_selections(self):
+        if not self._lint_selections:
+            return
+        self._lint_selections = []
+        self.highlight_current_line()
+
+    def set_issue_marks(self, issues):
+        """Mark report findings with severity colours and tooltips."""
+        document = self.document()
+        limit = max(0, document.characterCount() - 1)
+        colours = {
+            "error": QColor("#e53935"),
+            "warning": QColor("#f9a825"),
+            "info": QColor("#1e88e5"),
+        }
+        selections = []
+        for line, severity, message in issues:
+            block = document.findBlockByNumber(int(line) - 1)
+            if not block.isValid():
+                continue
+            length = len(block.text())
+            if length <= 0:
+                continue
+            colour = colours.get(str(severity).lower(), colours["warning"])
+            background = QColor(colour)
+            background.setAlpha(55)
+            cursor = QTextCursor(document)
+            cursor.setPosition(min(block.position(), limit))
+            cursor.setPosition(
+                min(block.position() + length, limit),
+                QTextCursor.MoveMode.KeepAnchor,
+            )
+            if not cursor.hasSelection():
+                continue
+            selection = QTextEdit.ExtraSelection()
+            selection.format.setBackground(background)
+            selection.format.setUnderlineStyle(
+                QTextCharFormat.UnderlineStyle.WaveUnderline
+            )
+            selection.format.setUnderlineColor(colour)
+            selection.format.setToolTip(str(message))
+            selection.cursor = cursor
+            selections.append(selection)
+        self._issue_selections = selections
+        self.highlight_current_line()
+
+    def clear_issue_marks(self):
+        if not self._issue_selections:
+            return
+        self._issue_selections = []
+        self.highlight_current_line()
+
     def apply_font(self, font):
         self.setFont(font)
         self.line_number_area.setFont(font)
@@ -1001,7 +5024,10 @@ class CodeEditor(QPlainTextEdit):
         self.line_number_area.update()
 
     def highlight_current_line(self):
-        selections = list(self._search_selections)
+        selections = list(self._diff_selections)
+        selections.extend(self._search_selections)
+        selections.extend(self._lint_selections)
+        selections.extend(self._issue_selections)
         if self.isReadOnly():
             self.setExtraSelections(selections)
             return
@@ -1159,10 +5185,12 @@ class ColorTabBar(QTabBar):
 
     def _color_for(self, index):
         if 0 <= index < len(self._colors):
-            color = QColor(self._colors[index])
-            if color.isValid():
-                return color
-        return self.palette().color(QPalette.ColorRole.Button)
+            value = self._colors[index]
+            if value:
+                color = QColor(value)
+                if color.isValid():
+                    return color
+        return None
 
     def paintEvent(self, event):
         self.align_close_buttons()
@@ -1172,34 +5200,73 @@ class ColorTabBar(QTabBar):
             rect = self.tabRect(index)
             if not rect.isValid():
                 continue
-            color = self._color_for(index)
+            base_fill = self._color_for(index)
+            has_color = base_fill is not None
+            fill = base_fill
             selected = index == self.currentIndex()
             hovered = index == self._hover_index
-            if selected:
-                color = color.lighter(112) if color.lightness() < 128 else color.darker(105)
-            elif hovered:
-                color = color.lighter(106) if color.lightness() < 128 else color.darker(102)
+            accent = self.palette().color(QPalette.ColorRole.Highlight)
+            text_color = QColor(
+                self.palette().color(QPalette.ColorRole.WindowText)
+            )
 
+            if has_color:
+                if selected:
+                    fill = (
+                        fill.lighter(112)
+                        if fill.lightness() < 128
+                        else fill.darker(105)
+                    )
+                elif hovered:
+                    fill = (
+                        fill.lighter(106)
+                        if fill.lightness() < 128
+                        else fill.darker(102)
+                    )
+                text_color = contrast_color(fill)
+            else:
+                if not selected:
+                    text_color.setAlpha(155)
+                if selected:
+                    fill = QColor(accent)
+                    fill.setAlpha(42)
+                elif hovered:
+                    fill = QColor(accent)
+                    fill.setAlpha(22)
+
+            body = rect.adjusted(2, 3, -2, -1)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(color)
-            painter.drawRoundedRect(rect.adjusted(1, 2, -1, -1), 7, 7)
+            if fill is not None:
+                painter.setBrush(fill)
+                painter.drawRoundedRect(body, 9, 9)
+            else:
+                painter.setBrush(Qt.BrushStyle.NoBrush)
 
             if selected:
-                text_color = contrast_color(color)
-                pen = painter.pen()
-                pen.setColor(text_color)
-                pen.setStyle(Qt.PenStyle.SolidLine)
-                pen.setWidth(0)
-                painter.setPen(pen)
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.drawRoundedRect(rect.adjusted(1, 2, -1, -1), 7, 7)
+                if has_color:
+                    outline = contrast_color(base_fill)
+                    outline.setAlpha(110)
+                    painter.setPen(QPen(outline, 1))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawRoundedRect(body.adjusted(0, 0, -1, -1), 9, 9)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                else:
+                    # Accent underline marks the active empty tab.
+                    indicator = QRect(
+                        body.left() + 9,
+                        body.bottom() - 3,
+                        max(12, body.width() - 18),
+                        3,
+                    )
+                    painter.setBrush(accent)
+                    painter.drawRoundedRect(indicator, 1.5, 1.5)
 
-            painter.setPen(contrast_color(color))
+            painter.setPen(text_color)
             font = self.font()
             font.setBold(selected)
             painter.setFont(font)
-            right_pad = 26 if self.tabsClosable() else 8
-            text_rect = rect.adjusted(9, 0, -right_pad, 0)
+            right_pad = 24 if self.tabsClosable() else 7
+            text_rect = body.adjusted(8, 0, -right_pad, 0)
             text = self.fontMetrics().elidedText(
                 self.tabText(index), Qt.TextElideMode.ElideRight, text_rect.width()
             )
@@ -1211,11 +5278,16 @@ class ColorTabBar(QTabBar):
 
             if self.tabsClosable():
                 close_rect = self.close_rect(index)
+                cross_color = QColor(text_color)
+                if not has_color:
+                    cross_color.setAlpha(190)
                 if hovered:
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor(255, 255, 255, 55))
+                    circle = QColor(cross_color)
+                    circle.setAlpha(38)
+                    painter.setBrush(circle)
                     painter.drawEllipse(close_rect.adjusted(2, 2, -2, -2))
-                pen = QPen(contrast_color(color))
+                pen = QPen(cross_color)
                 pen.setWidthF(1.8)
                 pen.setCapStyle(Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
@@ -1337,6 +5409,369 @@ class TabCloseButtonFilter(QObject):
 # ------------------------------------------------------------ application
 
 
+class CommandPaletteDialog(QDialog):
+    """Quick access to every menu command by typing part of its name."""
+
+    def __init__(self, window, commands):
+        super().__init__(window)
+        self.setWindowTitle(tr('Command palette'))
+        self.setModal(True)
+        self.resize(540, 380)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
+        self.input = QLineEdit()
+        self.input.setPlaceholderText(tr('Type a command…'))
+        self.input.setClearButtonEnabled(True)
+        layout.addWidget(self.input)
+        self.list = QListWidget()
+        layout.addWidget(self.list, 1)
+        self.commands = commands
+        self.input.textChanged.connect(self.refresh)
+        self.input.returnPressed.connect(self.run_current)
+        self.list.itemClicked.connect(lambda _item: self.run_current())
+        self.refresh("")
+        self.input.setFocus()
+
+    def refresh(self, query):
+        self.list.clear()
+        for command in filter_commands(self.commands, query):
+            label = command["text"]
+            if command["shortcut"]:
+                label = f"{label}    {command['shortcut']}"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, command)
+            self.list.addItem(item)
+        if self.list.count():
+            self.list.setCurrentRow(0)
+
+    def run_current(self):
+        item = self.list.currentItem()
+        if item is None:
+            return
+        command = item.data(Qt.ItemDataRole.UserRole)
+        self.accept()
+        if command["action"].isEnabled():
+            command["action"].trigger()
+
+
+def collect_commands(window):
+    """All named actions from the menu bar and the window itself."""
+    commands = []
+    seen = set()
+
+    def add(action):
+        if action is None or id(action) in seen or action.isSeparator():
+            return
+        text = action.text().replace("&", "").strip()
+        if not text:
+            return
+        seen.add(id(action))
+        shortcut = ""
+        shortcuts = action.shortcuts()
+        if shortcuts:
+            shortcut = shortcuts[0].toString()
+        elif not action.shortcut().isEmpty():
+            shortcut = action.shortcut().toString()
+        commands.append(
+            {"text": text, "shortcut": shortcut, "action": action}
+        )
+
+    def walk(menu):
+        for item in menu.actions():
+            if item.menu() is not None:
+                walk(item.menu())
+            else:
+                add(item)
+
+    for menu_action in window.menuBar().actions():
+        if menu_action.menu() is not None:
+            walk(menu_action.menu())
+    for action in window.actions():
+        add(action)
+    return commands
+
+
+def filter_commands(commands, query):
+    """Case-insensitive substring match over command names and shortcuts."""
+    needle = (query or "").strip().lower()
+    if not needle:
+        return list(commands)
+    return [
+        command
+        for command in commands
+        if needle in command["text"].lower()
+        or needle in command["shortcut"].lower()
+    ]
+
+
+class IptablesRuleDialog(QDialog):
+    """Interactive builder for iptables and ip6tables rules."""
+
+    def __init__(self, window, can_insert=True):
+        super().__init__(window)
+        self.setWindowTitle(tr('iptables rule…'))
+        self.setModal(True)
+        self.resize(780, 640)
+        self.insert_requested = False
+        self._command = ""
+        self._can_insert = bool(can_insert)
+        root = QVBoxLayout(self)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(6)
+        root.addLayout(grid)
+
+        def put(row, column, label, widget):
+            grid.addWidget(QLabel(tr(label)), row, column * 2)
+            grid.addWidget(widget, row, column * 2 + 1)
+
+        self.family_combo = QComboBox(self)
+        self.family_combo.addItem(tr('IPv4 (iptables)'), False)
+        self.family_combo.addItem(tr('IPv6 (ip6tables)'), True)
+        self.table_combo = QComboBox(self)
+        self.table_combo.addItems(IPTABLES_TABLES)
+        put(0, 0, 'Table:', self.table_combo)
+        put(0, 1, 'Family:', self.family_combo)
+
+        self.action_combo = QComboBox(self)
+        self.action_combo.addItem(tr('Append'), "append")
+        self.action_combo.addItem(tr('Insert'), "insert")
+        self.position_spin = QSpinBox(self)
+        self.position_spin.setRange(1, 100000)
+        self.position_spin.setValue(1)
+        put(1, 0, 'Action:', self.action_combo)
+        put(1, 1, 'Position:', self.position_spin)
+
+        self.chain_combo = QComboBox(self)
+        self.chain_combo.setEditable(True)
+        self.chain_combo.addItems(IPTABLES_CHAINS)
+        self.chain_combo.setCurrentText("INPUT")
+        self.protocol_combo = QComboBox(self)
+        self.protocol_combo.setEditable(True)
+        self.protocol_combo.addItems(IPTABLES_PROTOCOLS)
+        put(2, 0, 'Chain:', self.chain_combo)
+        put(2, 1, 'Protocol:', self.protocol_combo)
+
+        self.target_combo = QComboBox(self)
+        self.target_combo.setEditable(True)
+        self.target_combo.addItems(IPTABLES_TARGETS)
+        self.target_combo.setCurrentText("ACCEPT")
+        self.sudo_check = QCheckBox(tr('Run with sudo'), self)
+        put(3, 0, 'Target:', self.target_combo)
+        grid.addWidget(self.sudo_check, 3, 3)
+
+        self.source_edit = QLineEdit(self)
+        self.source_edit.setPlaceholderText("10.0.0.0/8, 10.0.0.5")
+        self.source_negate_check = QCheckBox(tr('Negate'), self)
+        self.destination_edit = QLineEdit(self)
+        self.destination_edit.setPlaceholderText("0.0.0.0/0")
+        self.destination_negate_check = QCheckBox(tr('Negate'), self)
+
+        def with_check(field, toggle):
+            container = QWidget(self)
+            row = QHBoxLayout(container)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.addWidget(field, 1)
+            row.addWidget(toggle)
+            return container
+
+        put(4, 0, 'Source:', with_check(
+            self.source_edit, self.source_negate_check
+        ))
+        put(4, 1, 'Destination:', with_check(
+            self.destination_edit, self.destination_negate_check
+        ))
+
+        self.in_interface_edit = QLineEdit(self)
+        self.in_interface_edit.setPlaceholderText("eth0")
+        self.out_interface_edit = QLineEdit(self)
+        self.out_interface_edit.setPlaceholderText("eth0")
+        put(5, 0, 'In interface:', self.in_interface_edit)
+        put(5, 1, 'Out interface:', self.out_interface_edit)
+
+        self.source_port_edit = QLineEdit(self)
+        self.source_port_edit.setPlaceholderText("1024:65535")
+        self.destination_port_edit = QLineEdit(self)
+        self.destination_port_edit.setPlaceholderText("22, 8000:8100")
+        put(6, 0, 'Source port:', self.source_port_edit)
+        put(6, 1, 'Destination port:', self.destination_port_edit)
+
+        states_widget = QWidget(self)
+        states_row = QHBoxLayout(states_widget)
+        states_row.setContentsMargins(0, 0, 0, 0)
+        self.state_checks = {}
+        for name in IPTABLES_STATES:
+            box = QCheckBox(name, self)
+            self.state_checks[name] = box
+            states_row.addWidget(box)
+        states_row.addStretch(1)
+
+        self.reject_combo = QComboBox(self)
+        self.reject_combo.addItem("", "")
+        for reason in IPTABLES_REJECT_WITH:
+            self.reject_combo.addItem(reason, reason)
+        self.log_level_combo = QComboBox(self)
+        self.log_level_combo.addItem("", "")
+        self.log_level_combo.addItems(IPTABLES_LOG_LEVELS)
+        self.log_prefix_edit = QLineEdit(self)
+        self.to_source_edit = QLineEdit(self)
+        self.to_destination_edit = QLineEdit(self)
+        self.to_ports_edit = QLineEdit(self)
+        self.to_ports_edit.setPlaceholderText("1024:65535")
+        put(7, 0, 'States:', states_widget)
+        put(7, 1, 'Reject with:', self.reject_combo)
+        put(8, 0, 'Log prefix:', self.log_prefix_edit)
+        put(8, 1, 'Log level:', self.log_level_combo)
+        put(9, 0, 'To source:', self.to_source_edit)
+        put(9, 1, 'To destination:', self.to_destination_edit)
+        put(10, 0, 'To ports:', self.to_ports_edit)
+
+        self.comment_edit = QLineEdit(self)
+        self.comment_edit.setPlaceholderText(tr('Allow SSH from LAN'))
+        grid.addWidget(QLabel(tr('Comment:')), 11, 0)
+        grid.addWidget(self.comment_edit, 11, 1, 1, 3)
+
+        self.hint_label = QLabel("", self)
+        self.error_label = QLabel("", self)
+        self.error_label.setStyleSheet("color: #c0392b;")
+        grid.addWidget(self.hint_label, 12, 0, 1, 4)
+        grid.addWidget(self.error_label, 13, 0, 1, 4)
+
+        root.addWidget(QLabel(tr('Command preview')))
+        self.preview = QPlainTextEdit(self)
+        self.preview.setReadOnly(True)
+        self.preview.setFixedHeight(84)
+        self.preview.setFont(
+            QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+        )
+        root.addWidget(self.preview)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Close, self
+        )
+        self.copy_button = buttons.addButton(
+            tr('Copy'), QDialogButtonBox.ButtonRole.ActionRole
+        )
+        self.insert_button = buttons.addButton(
+            tr('Insert'), QDialogButtonBox.ButtonRole.AcceptRole
+        )
+        buttons.rejected.connect(self.reject)
+        self.copy_button.clicked.connect(self.copy_command)
+        self.insert_button.clicked.connect(self.accept_insert)
+        root.addWidget(buttons)
+
+        self.family_combo.currentIndexChanged.connect(self._refresh)
+        self.table_combo.currentIndexChanged.connect(self._refresh)
+        self.action_combo.currentIndexChanged.connect(self._refresh)
+        self.position_spin.valueChanged.connect(self._refresh)
+        self.chain_combo.currentTextChanged.connect(self._refresh)
+        self.protocol_combo.currentTextChanged.connect(self._refresh)
+        self.target_combo.currentTextChanged.connect(self._refresh)
+        self.reject_combo.currentIndexChanged.connect(self._refresh)
+        self.log_level_combo.currentIndexChanged.connect(self._refresh)
+        for widget in (
+            self.source_edit, self.destination_edit,
+            self.in_interface_edit, self.out_interface_edit,
+            self.source_port_edit, self.destination_port_edit,
+            self.log_prefix_edit, self.to_source_edit,
+            self.to_destination_edit, self.to_ports_edit,
+            self.comment_edit,
+        ):
+            widget.textChanged.connect(self._refresh)
+        for widget in (
+            self.source_negate_check, self.destination_negate_check,
+            self.sudo_check,
+        ):
+            widget.toggled.connect(self._refresh)
+        for box in self.state_checks.values():
+            box.toggled.connect(self._refresh)
+        self._refresh()
+
+    def rule_options(self):
+        return {
+            "table": self.table_combo.currentText(),
+            "chain": self.chain_combo.currentText(),
+            "action": self.action_combo.currentData(),
+            "position": self.position_spin.value(),
+            "protocol": self.protocol_combo.currentText(),
+            "source": self.source_edit.text(),
+            "destination": self.destination_edit.text(),
+            "source_negate": self.source_negate_check.isChecked(),
+            "destination_negate": self.destination_negate_check.isChecked(),
+            "in_interface": self.in_interface_edit.text(),
+            "out_interface": self.out_interface_edit.text(),
+            "source_port": self.source_port_edit.text(),
+            "destination_port": self.destination_port_edit.text(),
+            "states": [
+                name for name, box in self.state_checks.items()
+                if box.isChecked()
+            ],
+            "target": self.target_combo.currentText(),
+            "reject_with": self.reject_combo.currentData() or "",
+            "log_prefix": self.log_prefix_edit.text(),
+            "log_level": self.log_level_combo.currentText(),
+            "to_source": self.to_source_edit.text(),
+            "to_destination": self.to_destination_edit.text(),
+            "to_ports": self.to_ports_edit.text(),
+            "comment": self.comment_edit.text(),
+            "ipv6": bool(self.family_combo.currentData()),
+            "sudo": self.sudo_check.isChecked(),
+        }
+
+    def build_command(self):
+        return build_iptables_command(**self.rule_options())
+
+    @property
+    def command(self):
+        return self._command
+
+    def _refresh(self, *_args):
+        self.position_spin.setEnabled(
+            self.action_combo.currentData() == "insert"
+        )
+        protocol = self.protocol_combo.currentText().strip().lower()
+        port_capable = protocol in ("tcp", "udp", "sctp", "udplite") or (
+            protocol.isdigit() and int(protocol) in (6, 17, 132, 136)
+        )
+        self.source_port_edit.setEnabled(port_capable)
+        self.destination_port_edit.setEnabled(port_capable)
+        target = self.target_combo.currentText().strip().upper()
+        self.reject_combo.setEnabled(target == "REJECT")
+        self.log_prefix_edit.setEnabled(target == "LOG")
+        self.log_level_combo.setEnabled(target == "LOG")
+        self.to_source_edit.setEnabled(target == "SNAT")
+        self.to_destination_edit.setEnabled(target == "DNAT")
+        self.to_ports_edit.setEnabled(target == "MASQUERADE")
+        self.hint_label.clear()
+        try:
+            command = self.build_command()
+        except Exception as exc:
+            self._command = ""
+            self.preview.clear()
+            self.error_label.setText(f"{tr('Check the fields')}: {exc}")
+            self.copy_button.setEnabled(False)
+            self.insert_button.setEnabled(False)
+            return
+        self._command = command
+        self.preview.setPlainText(command)
+        self.error_label.clear()
+        self.copy_button.setEnabled(True)
+        self.insert_button.setEnabled(self._can_insert)
+
+    def copy_command(self):
+        if not self._command:
+            return
+        QApplication.clipboard().setText(self._command)
+        self.hint_label.setText(tr('Copied to the clipboard'))
+
+    def accept_insert(self):
+        if not self._command:
+            return
+        self.insert_requested = True
+        self.accept()
+
+
 class DevopsNotepad(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1356,6 +5791,13 @@ class DevopsNotepad(QMainWindow):
         # Which buffers were in the right pane before it was hidden.
         self._split_hidden_ids = []
         self._split_hidden_active_id = None
+        # Yellow highlighting of lines that differ between the split panes.
+        self.split_diff = False
+        self._syncing_scroll = False
+        self._scroll_link = None
+        self._diff_panel_height = 0
+        self._diff_rows = None
+        self._diff_titles = ("", "")
         self._search_results = []
         self._search_index = -1
         self._search_dirty = False
@@ -1363,6 +5805,8 @@ class DevopsNotepad(QMainWindow):
         self._load_warning = None
         self._load_backup_path = None
         self._suppress_update_title = False
+        self._suppress_lock_prompt = True
+        self._prompting_lock = False
 
         self.editor_font = QFontDatabase.systemFont(
             QFontDatabase.SystemFont.FixedFont
@@ -1389,6 +5833,12 @@ class DevopsNotepad(QMainWindow):
         self.search_timer.setInterval(120)
         self.search_timer.timeout.connect(self.run_search)
 
+        # Debounced recomputation of the split-pane diff highlighting.
+        self.diff_timer = QTimer(self)
+        self.diff_timer.setSingleShot(True)
+        self.diff_timer.setInterval(120)
+        self.diff_timer.timeout.connect(self.refresh_split_diff)
+
         # Closing via «×» is delayed so a double click can cancel it.
         self._pending_close_note = None
         self._suppress_close_until = 0.0
@@ -1412,7 +5862,21 @@ class DevopsNotepad(QMainWindow):
             self.opacity_value = 100
         self.opacity_value = max(MIN_OPACITY, min(100, self.opacity_value))
         self.word_wrap = bool(state.get("word_wrap", True))
+        self.lint_highlight = bool(state.get("lint_highlight", True))
+        self.font_family = str(state.get("font_family", "") or "")
+        self.accent_color = str(state.get("accent_color", "") or "")
+        self.compact = bool(state.get("compact", False))
+        recent = state.get("recent_files", [])
+        self.recent_files = [
+            str(path) for path in recent if isinstance(path, str)
+        ][:10]
+        history = state.get("search_history", [])
+        self.search_history = [
+            str(term) for term in history if isinstance(term, str)
+        ][:15]
         self._title_edit_note = None
+        if self.font_family:
+            self.editor_font.setFamily(self.font_family)
         self.editor_font.setPointSize(self.font_size)
         self.dark = self.resolve_dark()
 
@@ -1433,11 +5897,12 @@ class DevopsNotepad(QMainWindow):
                 or any(note["id"] == note_id for note in self.tabs)
             ):
                 note_id = None
-            self.add_tab(
+            note = self.add_tab(
                 title=tab_data.get("title") or tr('Buffer'),
                 content=tab_data.get("content", ""),
                 language=tab_data.get("language", "yaml"),
                 color=tab_data.get("color"),
+                custom_color=bool(tab_data.get("custom_color", False)),
                 show_preview=bool(tab_data.get("preview", False)),
                 screenshots=tab_data.get("screenshots", []),
                 show_image=bool(tab_data.get("show_image", False)),
@@ -1449,7 +5914,18 @@ class DevopsNotepad(QMainWindow):
                 cursor=tab_data.get("cursor"),
                 scroll=tab_data.get("scroll"),
                 splitter_sizes=tab_data.get("splitter_sizes"),
+                encoding=tab_data.get("encoding") or DEFAULT_TEXT_ENCODING,
+                file_path=tab_data.get("file_path", ""),
             )
+            encrypted = tab_data.get("encrypted")
+            if (
+                isinstance(encrypted, dict)
+                and isinstance(encrypted.get("salt"), str)
+                and isinstance(encrypted.get("token"), str)
+                and encrypted["salt"]
+                and encrypted["token"]
+            ):
+                self.apply_encrypted_state(note, encrypted)
         if not self.tabs:
             self.add_tab(title=tr('Buffer 1'), content="", language="", select=False)
 
@@ -1500,6 +5976,9 @@ class DevopsNotepad(QMainWindow):
         # Clean up old orphaned images — not at startup, so as not to
         # delay the window appearing.
         QTimer.singleShot(3000, self.cleanup_orphan_screenshots)
+        self._suppress_lock_prompt = False
+        if self.current_note() is not None and self.current_note().get("locked"):
+            QTimer.singleShot(0, lambda: self.prompt_unlock(self.current_note()))
 
     # ------------------------------------------------------------- data
 
@@ -1512,6 +5991,7 @@ class DevopsNotepad(QMainWindow):
             "opacity": 100,
             "keep_above": False,
             "word_wrap": True,
+            "lint_highlight": True,
             "theme": "system",
             "language": None,
             "font_size": 12,
@@ -1608,11 +6088,14 @@ class DevopsNotepad(QMainWindow):
                         "content": editor.toPlainText(),
                         "language": note["language"] or "",
                         "color": note.get("color") or "",
+                        "custom_color": bool(note.get("custom_color")),
                         "preview": bool(note.get("show_preview")),
                         "screenshots": list(note.get("screenshots", [])),
                         "show_image": bool(note.get("show_image")),
                         "pane": note.get("pane", "left"),
                         "language_locked": bool(note.get("language_locked")),
+                        "encoding": note.get("encoding") or DEFAULT_TEXT_ENCODING,
+                        "file_path": str(note.get("file_path") or ""),
                     }
                 else:
                     # Content has not changed — do not serialise the whole text again.
@@ -1629,8 +6112,17 @@ class DevopsNotepad(QMainWindow):
                         "language": note["language"] or "",
                         "language_locked": bool(note.get("language_locked")),
                         "pane": note.get("pane", "left"),
+                        "custom_color": bool(note.get("custom_color")),
+                        "encoding": note.get("encoding") or DEFAULT_TEXT_ENCODING,
+                        "file_path": str(note.get("file_path") or ""),
                     }
                 )
+                encrypted_payload = self.encryption_payload(note)
+                if encrypted_payload is None:
+                    tab["encrypted"] = None
+                else:
+                    tab["content"] = ""
+                    tab["encrypted"] = encrypted_payload
                 tabs.append(tab)
                 entries.append((note, tab))
 
@@ -1645,6 +6137,7 @@ class DevopsNotepad(QMainWindow):
                 "opacity": self.opacity_value,
                 "keep_above": self.keep_action.isChecked(),
                 "word_wrap": self.word_wrap,
+                "lint_highlight": self.lint_highlight,
                 "split_hidden": (
                     [note_id for note_id in self._split_hidden_ids
                      if any(note["id"] == note_id for note in self.tabs)]
@@ -1659,6 +6152,11 @@ class DevopsNotepad(QMainWindow):
                 "theme": self.theme,
                 "language": self.language,
                 "font_size": self.font_size,
+                "font_family": self.font_family,
+                "accent_color": self.accent_color,
+                "compact": bool(self.compact),
+                "recent_files": list(self.recent_files[:10]),
+                "search_history": list(self.search_history[:15]),
                 "width": geometry.width(),
                 "height": geometry.height(),
                 "x": geometry.x(),
@@ -1686,6 +6184,8 @@ class DevopsNotepad(QMainWindow):
             for note, tab in entries:
                 note["dirty"] = False
                 note["_saved_dict"] = dict(tab)
+                if tab.get("encrypted"):
+                    note["encrypted_data"] = dict(tab["encrypted"])
             self.status_left.setText(
                 tr('Saved to ') + datetime.now().strftime("%H:%M:%S")
             )
@@ -1765,8 +6265,13 @@ class DevopsNotepad(QMainWindow):
         top = QWidget()
         top.setObjectName("TopPanel")
         top_layout = QVBoxLayout(top)
-        top_layout.setContentsMargins(9, 7, 9, 7)
-        top_layout.setSpacing(6)
+        if self.compact:
+            top_layout.setContentsMargins(5, 3, 5, 3)
+            top_layout.setSpacing(3)
+        else:
+            top_layout.setContentsMargins(9, 7, 9, 7)
+            top_layout.setSpacing(6)
+        self.top_layout = top_layout
 
         row1 = QHBoxLayout()
         row1.setSpacing(6)
@@ -1798,6 +6303,8 @@ class DevopsNotepad(QMainWindow):
         self.md_button.setText("B")
         self.md_button.setToolTip(tr('Markdown formatting'))
         self.md_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.md_button.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self.md_button.setMinimumWidth(30)
         self.md_menu = self.build_markdown_menu()
         self.md_button.setMenu(self.md_menu)
 
@@ -1819,9 +6326,9 @@ class DevopsNotepad(QMainWindow):
             self.find_action,
             self.detect_action,
         ):
-            row1.addWidget(self._tool_button(action))
+            row1.addWidget(self._tool_button(action, shrinkable=True))
         row1.addWidget(self.md_button)
-        row1.addWidget(self._tool_button(self.preview_action))
+        row1.addWidget(self._tool_button(self.preview_action, shrinkable=True))
         row1.addStretch(1)
         top_layout.addLayout(row1)
 
@@ -1831,7 +6338,8 @@ class DevopsNotepad(QMainWindow):
         row2.addWidget(QLabel(tr('Name:')))
         self.title_entry = QLineEdit()
         self.title_entry.setPlaceholderText(tr('Tab name (F2)'))
-        self.title_entry.setMinimumWidth(150)
+        self.title_entry.setMinimumWidth(60)
+        self.title_entry.setMaxLength(MAX_TAB_TITLE_LENGTH)
         self.title_entry.setClearButtonEnabled(True)
         self.title_entry.textEdited.connect(self.on_title_edited)
         self.title_entry.editingFinished.connect(self.on_title_finished)
@@ -1840,6 +6348,10 @@ class DevopsNotepad(QMainWindow):
         row2.addWidget(QLabel(tr('Language:')))
         self.lang_combo = QComboBox()
         self.lang_combo.setToolTip(tr('Syntax highlighting'))
+        self.lang_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.lang_combo.setMinimumContentsLength(6)
         for label, lang_id in LANGUAGE_VARIANTS:
             self.lang_combo.addItem(tr(label), lang_id)
         self.lang_combo.currentIndexChanged.connect(self.on_language_changed)
@@ -1873,8 +6385,12 @@ class DevopsNotepad(QMainWindow):
         self.main_splitter.setChildrenCollapsible(False)
         self.main_splitter.addWidget(self.view_splitter)
         self.main_splitter.addWidget(self.search_panel)
+        self.diff_panel = self.build_diff_panel()
+        self.main_splitter.addWidget(self.diff_panel)
         self.main_splitter.setStretchFactor(0, 1)
         self.main_splitter.setStretchFactor(1, 0)
+        self.main_splitter.setStretchFactor(2, 0)
+        self.main_splitter.splitterMoved.connect(self._on_main_splitter_moved)
         outer.addWidget(self.main_splitter, 1)
 
         # --- status ---------------------------------------------------------
@@ -1899,6 +6415,14 @@ class DevopsNotepad(QMainWindow):
         widget.installEventFilter(self)
         bar = ColorTabBar(widget)
         widget.setTabBar(bar)
+        add_button = QToolButton(widget)
+        add_button.setText("+")
+        add_button.setToolTip(tr('New tab'))
+        add_button.setAutoRaise(True)
+        add_button.clicked.connect(
+            lambda _checked=False, p=pane: self.on_new_tab_in_pane(p)
+        )
+        widget.setCornerWidget(add_button, Qt.Corner.TopRightCorner)
         bar.tab_middle_clicked.connect(
             lambda index, p=pane: self.on_tab_middle_clicked(index, p)
         )
@@ -1932,6 +6456,18 @@ class DevopsNotepad(QMainWindow):
         self.search_input.setClearButtonEnabled(True)
         self.search_input.returnPressed.connect(lambda: self.find_next(1))
         row.addWidget(self.search_input, 1)
+
+        self.search_history_button = QToolButton()
+        self.search_history_button.setText("▾")
+        self.search_history_button.setToolTip(tr('Search history'))
+        self.search_history_button.setAutoRaise(True)
+        self.search_history_button.setPopupMode(
+            QToolButton.ToolButtonPopupMode.InstantPopup
+        )
+        self.search_history_menu = QMenu(self)
+        self.search_history_button.setMenu(self.search_history_menu)
+        row.addWidget(self.search_history_button)
+        self.update_search_history_menu()
 
         row.addWidget(QLabel(tr('Replace:')))
         self.replace_input = QLineEdit()
@@ -1999,9 +6535,12 @@ class DevopsNotepad(QMainWindow):
         self.search_panel.setVisible(True)
         if hasattr(self, "main_splitter"):
             sizes = self.main_splitter.sizes()
-            if len(sizes) == 2 and sizes[1] < 120:
+            index = self.main_splitter.indexOf(self.search_panel)
+            if 0 <= index < len(sizes) and sizes[index] < 120:
                 total = max(sum(sizes), 320)
-                self.main_splitter.setSizes([max(200, total - 140), 140])
+                sizes[index] = 140
+                sizes[0] = max(200, total - sum(sizes[1:]))
+                self.main_splitter.setSizes(sizes)
         target = self.replace_input if replace_mode else self.search_input
         if not replace_mode:
             editor = self.current_editor()
@@ -2015,12 +6554,66 @@ class DevopsNotepad(QMainWindow):
 
     def close_search(self):
         self.search_timer.stop()
+        if self.search_input.text().strip():
+            self.remember_search_term()
         self.search_panel.setVisible(False)
         for note in self.tabs:
             note["editor"].clear_search_selections()
         editor = self.current_editor()
         if editor is not None:
             editor.setFocus()
+
+    def update_search_history_menu(self):
+        menu = getattr(self, "search_history_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        if not self.search_history:
+            empty = menu.addAction(tr('No search history'))
+            empty.setEnabled(False)
+        else:
+            for term in self.search_history:
+                action = menu.addAction(term)
+                action.triggered.connect(
+                    lambda _checked=False, t=term: self.apply_search_history(t)
+                )
+        menu.addSeparator()
+        templates = menu.addMenu(tr('Regex templates'))
+        for label, pattern in REGEX_TEMPLATES:
+            action = templates.addAction(label)
+            action.triggered.connect(
+                lambda _checked=False, p=pattern: self.apply_regex_template(p)
+            )
+        menu.addSeparator()
+        clear = menu.addAction(tr('Clear search history'))
+        clear.triggered.connect(self.clear_search_history)
+
+    def apply_search_history(self, term):
+        self.search_input.setText(term)
+        self.search_input.setFocus()
+        self.run_search()
+
+    def apply_regex_template(self, pattern):
+        self.regex_check.setChecked(True)
+        self.search_input.setText(pattern)
+        self.search_input.setFocus()
+        self.run_search()
+
+    def remember_search_term(self, term=None):
+        term = (self.search_input.text() if term is None else term).strip()
+        if len(term) < 2:
+            return
+        self.search_history = [item for item in self.search_history if item != term]
+        self.search_history.insert(0, term)
+        self.search_history = self.search_history[:15]
+        self.update_search_history_menu()
+        self.schedule_save()
+
+    def clear_search_history(self):
+        self.search_history = []
+        self.update_search_history_menu()
+        self.status_left.setText(tr('Search history cleared'))
+        self.schedule_save()
 
     def schedule_search(self, *_):
         self._search_dirty = True
@@ -2146,6 +6739,7 @@ class DevopsNotepad(QMainWindow):
         if not self.search_input.text():
             self.search_input.setFocus()
             return
+        self.remember_search_term()
         if self._search_dirty or not self._search_results:
             self.run_search()
         if not self._search_results:
@@ -2262,10 +6856,13 @@ class DevopsNotepad(QMainWindow):
         return action
 
     @staticmethod
-    def _tool_button(action):
+    def _tool_button(action, shrinkable=False):
         button = QToolButton()
         button.setDefaultAction(action)
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        if shrinkable:
+            button.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            button.setMinimumWidth(30)
         return button
 
     def build_menu(self):
@@ -2277,12 +6874,35 @@ class DevopsNotepad(QMainWindow):
         self.open_action.setToolTip(tr('Open a text file or image in a new tab'))
         self.open_action.triggered.connect(self.on_open_files)
         file_menu.addAction(self.open_action)
+        self.recent_menu = file_menu.addMenu(tr('Recent files'))
+        self.update_recent_menu()
+        self.snapshots_menu = file_menu.addMenu(tr('Snapshots'))
+        self.snapshots_menu.aboutToShow.connect(self.populate_snapshots_menu)
 
         self.save_as_action = QAction(tr('Save to file…'), self)
         self.save_as_action.setShortcut(QKeySequence("Ctrl+Shift+S"))
         self.save_as_action.setToolTip(tr('Save the current buffer to a regular file'))
         self.save_as_action.triggered.connect(self.on_save_as)
         file_menu.addAction(self.save_as_action)
+        encoding_menu = file_menu.addMenu(tr('Encoding'))
+        detect_encoding_action = QAction(tr('Detect encoding'), self)
+        detect_encoding_action.setToolTip(
+            tr('Determine the encoding of the tab’s file')
+        )
+        detect_encoding_action.triggered.connect(self.on_detect_encoding)
+        encoding_menu.addAction(detect_encoding_action)
+        reopen_encoding_action = QAction(tr('Reopen with encoding…'), self)
+        reopen_encoding_action.setToolTip(
+            tr('Reload the file using another text encoding')
+        )
+        reopen_encoding_action.triggered.connect(self.on_reopen_with_encoding)
+        encoding_menu.addAction(reopen_encoding_action)
+        save_encoding_action = QAction(tr('Save with encoding…'), self)
+        save_encoding_action.setToolTip(
+            tr('Choose the encoding used when saving the buffer')
+        )
+        save_encoding_action.triggered.connect(self.on_save_with_encoding)
+        encoding_menu.addAction(save_encoding_action)
         file_menu.addSeparator()
         file_menu.addAction(self.new_action)
         file_menu.addAction(self.save_action)
@@ -2326,6 +6946,12 @@ class DevopsNotepad(QMainWindow):
         file_menu.addAction(quit_action)
 
         edit_menu = menu_bar.addMenu(tr('Edit'))
+        palette_action = QAction(tr('Command palette…'), self)
+        palette_action.setShortcut(QKeySequence("Ctrl+Shift+P"))
+        palette_action.setToolTip(tr('Search and run any command'))
+        palette_action.triggered.connect(self.open_command_palette)
+        edit_menu.addAction(palette_action)
+        edit_menu.addSeparator()
         edit_menu.addAction(self.find_action)
         replace_action = QAction(tr('Find and replace…'), self)
         replace_action.setShortcut(QKeySequence("Ctrl+H"))
@@ -2340,6 +6966,433 @@ class DevopsNotepad(QMainWindow):
         find_prev_action.setShortcut(QKeySequence("Shift+F3"))
         find_prev_action.triggered.connect(lambda: self.find_next(-1))
         edit_menu.addAction(find_prev_action)
+        edit_menu.addSeparator()
+        go_to_line_action = QAction(tr('Go to line…'), self)
+        go_to_line_action.setShortcut(QKeySequence("Ctrl+G"))
+        go_to_line_action.triggered.connect(self.on_go_to_line)
+        edit_menu.addAction(go_to_line_action)
+        duplicate_line_action = QAction(tr('Duplicate line'), self)
+        duplicate_line_action.setShortcut(QKeySequence("Ctrl+D"))
+        duplicate_line_action.triggered.connect(self.on_duplicate_line)
+        edit_menu.addAction(duplicate_line_action)
+        comment_action = QAction(tr('Toggle comment'), self)
+        comment_action.setShortcut(QKeySequence("Ctrl+/"))
+        comment_action.triggered.connect(self.on_toggle_comment)
+        edit_menu.addAction(comment_action)
+
+        tools_menu = menu_bar.addMenu(tr('Tools'))
+
+        text_menu = tools_menu.addMenu(tr('Text'))
+        sort_asc_action = QAction(tr('Sort lines A→Z'), self)
+        sort_asc_action.triggered.connect(
+            lambda _checked=False: self.on_sort_lines(False)
+        )
+        text_menu.addAction(sort_asc_action)
+        sort_desc_action = QAction(tr('Sort lines Z→A'), self)
+        sort_desc_action.triggered.connect(
+            lambda _checked=False: self.on_sort_lines(True)
+        )
+        text_menu.addAction(sort_desc_action)
+        dedupe_action = QAction(tr('Remove duplicate lines'), self)
+        dedupe_action.triggered.connect(self.on_dedupe_lines)
+        text_menu.addAction(dedupe_action)
+        empty_lines_action = QAction(tr('Remove empty lines'), self)
+        empty_lines_action.triggered.connect(self.on_remove_empty_lines)
+        text_menu.addAction(empty_lines_action)
+        trim_action = QAction(tr('Trim trailing spaces'), self)
+        trim_action.triggered.connect(self.on_trim_trailing_spaces)
+        text_menu.addAction(trim_action)
+        tabs_action = QAction(tr('Tabs to spaces'), self)
+        tabs_action.triggered.connect(self.on_tabs_to_spaces)
+        text_menu.addAction(tabs_action)
+        reverse_action = QAction(tr('Reverse lines'), self)
+        reverse_action.triggered.connect(self.on_reverse_lines)
+        text_menu.addAction(reverse_action)
+        text_menu.addSeparator()
+        sort_unique_asc_action = QAction(tr('Sort and dedupe A→Z'), self)
+        sort_unique_asc_action.triggered.connect(
+            lambda _checked=False: self.on_sort_unique_lines(False)
+        )
+        text_menu.addAction(sort_unique_asc_action)
+        sort_unique_desc_action = QAction(tr('Sort and dedupe Z→A'), self)
+        sort_unique_desc_action.triggered.connect(
+            lambda _checked=False: self.on_sort_unique_lines(True)
+        )
+        text_menu.addAction(sort_unique_desc_action)
+        number_lines_action = QAction(tr('Number lines'), self)
+        number_lines_action.triggered.connect(self.on_number_lines)
+        text_menu.addAction(number_lines_action)
+        shuffle_lines_action = QAction(tr('Shuffle lines'), self)
+        shuffle_lines_action.triggered.connect(self.on_shuffle_lines)
+        text_menu.addAction(shuffle_lines_action)
+        collapse_action = QAction(tr('Collapse blank lines'), self)
+        collapse_action.triggered.connect(self.on_collapse_blank_lines)
+        text_menu.addAction(collapse_action)
+        strip_ansi_action = QAction(tr('Strip ANSI colours'), self)
+        strip_ansi_action.triggered.connect(self.on_strip_ansi)
+        text_menu.addAction(strip_ansi_action)
+        join_lines_action = QAction(tr('Join lines…'), self)
+        join_lines_action.triggered.connect(self.on_join_lines)
+        text_menu.addAction(join_lines_action)
+        split_lines_action = QAction(tr('Split lines…'), self)
+        split_lines_action.triggered.connect(self.on_split_lines)
+        text_menu.addAction(split_lines_action)
+        quote_lines_action = QAction(tr('Quote lines'), self)
+        quote_lines_action.triggered.connect(self.on_quote_lines)
+        text_menu.addAction(quote_lines_action)
+        text_menu.addSeparator()
+        for kind, label in (
+            ("upper", 'UPPERCASE'),
+            ("lower", 'lowercase'),
+            ("title", 'Title Case'),
+            ("sentence", 'Sentence case'),
+            ("camel", 'camelCase'),
+            ("snake", 'snake_case'),
+            ("kebab", 'kebab-case'),
+        ):
+            action = QAction(tr(label), self)
+            action.triggered.connect(
+                lambda _checked=False, name=kind: self.on_change_case(name)
+            )
+            text_menu.addAction(action)
+
+        convert_menu = tools_menu.addMenu(tr('Convert'))
+        base64_encode_action = QAction(tr('Base64: encode'), self)
+        base64_encode_action.triggered.connect(self.on_base64_encode)
+        convert_menu.addAction(base64_encode_action)
+        base64_decode_action = QAction(tr('Base64: decode'), self)
+        base64_decode_action.triggered.connect(self.on_base64_decode)
+        convert_menu.addAction(base64_decode_action)
+        url_encode_action = QAction(tr('URL: encode'), self)
+        url_encode_action.triggered.connect(self.on_url_encode)
+        convert_menu.addAction(url_encode_action)
+        url_decode_action = QAction(tr('URL: decode'), self)
+        url_decode_action.triggered.connect(self.on_url_decode)
+        convert_menu.addAction(url_decode_action)
+        hex_encode_action = QAction(tr('Hex: encode'), self)
+        hex_encode_action.triggered.connect(self.on_hex_encode)
+        convert_menu.addAction(hex_encode_action)
+        hex_decode_action = QAction(tr('Hex: decode'), self)
+        hex_decode_action.triggered.connect(self.on_hex_decode)
+        convert_menu.addAction(hex_decode_action)
+        convert_menu.addSeparator()
+        yaml_to_json_action = QAction(tr('YAML → JSON'), self)
+        yaml_to_json_action.triggered.connect(self.on_yaml_to_json)
+        convert_menu.addAction(yaml_to_json_action)
+        json_to_yaml_action = QAction(tr('JSON → YAML'), self)
+        json_to_yaml_action.triggered.connect(self.on_json_to_yaml)
+        convert_menu.addAction(json_to_yaml_action)
+        csv_to_json_action = QAction(tr('CSV → JSON'), self)
+        csv_to_json_action.triggered.connect(self.on_csv_to_json)
+        convert_menu.addAction(csv_to_json_action)
+        format_xml_action = QAction(tr('Format XML'), self)
+        format_xml_action.triggered.connect(self.on_format_xml)
+        convert_menu.addAction(format_xml_action)
+        convert_menu.addSeparator()
+        escape_json_action = QAction(tr('Escape JSON string'), self)
+        escape_json_action.triggered.connect(self.on_escape_json_string)
+        convert_menu.addAction(escape_json_action)
+        unescape_json_action = QAction(tr('Unescape JSON string'), self)
+        unescape_json_action.triggered.connect(self.on_unescape_json_string)
+        convert_menu.addAction(unescape_json_action)
+        convert_menu.addSeparator()
+        base64url_encode_action = QAction(tr('Base64 URL: encode'), self)
+        base64url_encode_action.triggered.connect(self.on_base64url_encode)
+        convert_menu.addAction(base64url_encode_action)
+        base64url_decode_action = QAction(tr('Base64 URL: decode'), self)
+        base64url_decode_action.triggered.connect(self.on_base64url_decode)
+        convert_menu.addAction(base64url_decode_action)
+        html_encode_action = QAction(tr('HTML: encode'), self)
+        html_encode_action.triggered.connect(self.on_html_encode)
+        convert_menu.addAction(html_encode_action)
+        html_decode_action = QAction(tr('HTML: decode'), self)
+        html_decode_action.triggered.connect(self.on_html_decode)
+        convert_menu.addAction(html_decode_action)
+        csv_markdown_action = QAction(tr('CSV → Markdown'), self)
+        csv_markdown_action.triggered.connect(self.on_csv_to_markdown)
+        convert_menu.addAction(csv_markdown_action)
+        jsonl_json_action = QAction(tr('JSON Lines → JSON'), self)
+        jsonl_json_action.triggered.connect(self.on_jsonl_to_json)
+        convert_menu.addAction(jsonl_json_action)
+        json_jsonl_action = QAction(tr('JSON → JSON Lines'), self)
+        json_jsonl_action.triggered.connect(self.on_json_to_jsonl)
+        convert_menu.addAction(json_jsonl_action)
+        toml_json_action = QAction(tr('TOML → JSON'), self)
+        toml_json_action.triggered.connect(self.on_toml_to_json)
+        convert_menu.addAction(toml_json_action)
+        dotenv_json_action = QAction(tr('.env → JSON'), self)
+        dotenv_json_action.triggered.connect(self.on_dotenv_to_json)
+        convert_menu.addAction(dotenv_json_action)
+        json_dotenv_action = QAction(tr('JSON → .env'), self)
+        json_dotenv_action.triggered.connect(self.on_json_to_dotenv)
+        convert_menu.addAction(json_dotenv_action)
+        query_json_action = QAction(tr('Query string → JSON'), self)
+        query_json_action.triggered.connect(self.on_query_to_json)
+        convert_menu.addAction(query_json_action)
+        json_query_action = QAction(tr('JSON → query string'), self)
+        json_query_action.triggered.connect(self.on_json_to_query)
+        convert_menu.addAction(json_query_action)
+
+        data_menu = tools_menu.addMenu(tr('Data'))
+        format_json_action = QAction(tr('Format JSON'), self)
+        format_json_action.triggered.connect(self.on_format_json)
+        data_menu.addAction(format_json_action)
+        validate_json_action = QAction(tr('Validate JSON'), self)
+        validate_json_action.triggered.connect(self.on_validate_json)
+        data_menu.addAction(validate_json_action)
+        format_yaml_action = QAction(tr('Format YAML'), self)
+        format_yaml_action.triggered.connect(self.on_format_yaml)
+        data_menu.addAction(format_yaml_action)
+        validate_yaml_action = QAction(tr('Validate YAML'), self)
+        validate_yaml_action.triggered.connect(self.on_validate_yaml)
+        data_menu.addAction(validate_yaml_action)
+        data_menu.addSeparator()
+        kube_name_action = QAction(tr('Validate Kubernetes name'), self)
+        kube_name_action.triggered.connect(self.on_validate_kubernetes_name)
+        data_menu.addAction(kube_name_action)
+        data_menu.addSeparator()
+        minify_json_action = QAction(tr('Minify JSON'), self)
+        minify_json_action.triggered.connect(self.on_minify_json)
+        data_menu.addAction(minify_json_action)
+        minify_xml_action = QAction(tr('Minify XML'), self)
+        minify_xml_action.triggered.connect(self.on_minify_xml)
+        data_menu.addAction(minify_xml_action)
+        kube_resources_action = QAction(tr('Kubernetes resources'), self)
+        kube_resources_action.triggered.connect(self.on_kubernetes_resources)
+        data_menu.addAction(kube_resources_action)
+        kube_images_action = QAction(tr('Kubernetes images'), self)
+        kube_images_action.triggered.connect(self.on_kubernetes_images)
+        data_menu.addAction(kube_images_action)
+        emails_action = QAction(tr('Extract e-mail addresses'), self)
+        emails_action.triggered.connect(self.on_extract_emails)
+        data_menu.addAction(emails_action)
+
+        cicd_menu = tools_menu.addMenu(tr('CI / CD'))
+        dockerfile_action = QAction(tr('Dockerfile lint'), self)
+        dockerfile_action.triggered.connect(self.on_dockerfile_lint)
+        cicd_menu.addAction(dockerfile_action)
+        compose_action = QAction(tr('Compose summary'), self)
+        compose_action.triggered.connect(self.on_compose_summary)
+        cicd_menu.addAction(compose_action)
+        ci_summary_action = QAction(tr('CI pipeline summary'), self)
+        ci_summary_action.triggered.connect(self.on_ci_summary)
+        cicd_menu.addAction(ci_summary_action)
+        cicd_menu.addSeparator()
+        github_actions_generate = QAction(
+            tr('Generate GitHub Actions…'), self
+        )
+        github_actions_generate.triggered.connect(
+            self.on_generate_github_actions
+        )
+        cicd_menu.addAction(github_actions_generate)
+        gitlab_ci_generate = QAction(tr('Generate GitLab CI…'), self)
+        gitlab_ci_generate.triggered.connect(self.on_generate_gitlab_ci)
+        cicd_menu.addAction(gitlab_ci_generate)
+
+        config_menu = tools_menu.addMenu(tr('Config & secrets'))
+        dotenv_check_action = QAction(tr('.env check'), self)
+        dotenv_check_action.triggered.connect(self.on_dotenv_check)
+        config_menu.addAction(dotenv_check_action)
+        k8s_audit_action = QAction(
+            tr('Kubernetes manifest audit'), self
+        )
+        k8s_audit_action.triggered.connect(self.on_kubernetes_audit)
+        config_menu.addAction(k8s_audit_action)
+        config_menu.addSeparator()
+        secret_scan_action = QAction(tr('Scan for secrets'), self)
+        secret_scan_action.triggered.connect(self.on_scan_secrets)
+        config_menu.addAction(secret_scan_action)
+        mask_secrets_action = QAction(tr('Mask secrets'), self)
+        mask_secrets_action.triggered.connect(self.on_mask_secrets)
+        config_menu.addAction(mask_secrets_action)
+        config_menu.addSeparator()
+        config_diff_action = QAction(
+            tr('Config keys: compare with clipboard'), self
+        )
+        config_diff_action.triggered.connect(
+            self.on_config_keys_with_clipboard
+        )
+        config_menu.addAction(config_diff_action)
+
+        network_menu = tools_menu.addMenu(tr('Network'))
+        ip_calculator_action = QAction(tr('IP / CIDR calculator…'), self)
+        ip_calculator_action.triggered.connect(self.on_ip_calculator)
+        network_menu.addAction(ip_calculator_action)
+        extract_ips_action = QAction(tr('Extract IP addresses'), self)
+        extract_ips_action.triggered.connect(self.on_extract_ips)
+        network_menu.addAction(extract_ips_action)
+        extract_urls_action = QAction(tr('Extract URLs'), self)
+        extract_urls_action.triggered.connect(self.on_extract_urls)
+        network_menu.addAction(extract_urls_action)
+        parse_url_action = QAction(tr('Parse URL…'), self)
+        parse_url_action.triggered.connect(self.on_parse_url)
+        network_menu.addAction(parse_url_action)
+        port_lookup_action = QAction(tr('Port lookup…'), self)
+        port_lookup_action.triggered.connect(self.on_port_lookup)
+        network_menu.addAction(port_lookup_action)
+        iptables_action = QAction(tr('iptables rule…'), self)
+        iptables_action.triggered.connect(self.on_iptables_rule)
+        network_menu.addAction(iptables_action)
+        network_menu.addSeparator()
+        split_network_action = QAction(tr('Split network…'), self)
+        split_network_action.triggered.connect(self.on_split_network)
+        network_menu.addAction(split_network_action)
+        summarize_action = QAction(tr('Summarize networks'), self)
+        summarize_action.triggered.connect(self.on_summarize_networks)
+        network_menu.addAction(summarize_action)
+        extract_macs_action = QAction(tr('Extract MAC addresses'), self)
+        extract_macs_action.triggered.connect(self.on_extract_macs)
+        network_menu.addAction(extract_macs_action)
+        mac_format_action = QAction(tr('MAC address formats…'), self)
+        mac_format_action.triggered.connect(self.on_mac_format)
+        network_menu.addAction(mac_format_action)
+        extract_hosts_action = QAction(tr('Extract host names'), self)
+        extract_hosts_action.triggered.connect(self.on_extract_hosts)
+        network_menu.addAction(extract_hosts_action)
+        http_status_action = QAction(tr('HTTP status code…'), self)
+        http_status_action.triggered.connect(self.on_http_status)
+        network_menu.addAction(http_status_action)
+        network_menu.addSeparator()
+        ports_action = QAction(tr('Listening ports summary'), self)
+        ports_action.triggered.connect(self.on_listening_ports)
+        network_menu.addAction(ports_action)
+        dns_action = QAction(tr('DNS answer summary'), self)
+        dns_action.triggered.connect(self.on_dns_summary)
+        network_menu.addAction(dns_action)
+
+        logs_menu = tools_menu.addMenu(tr('Logs'))
+        log_summary_action = QAction(tr('Log summary'), self)
+        log_summary_action.triggered.connect(self.on_log_summary)
+        logs_menu.addAction(log_summary_action)
+        log_filter_action = QAction(tr('Filter by level…'), self)
+        log_filter_action.triggered.connect(self.on_filter_log_level)
+        logs_menu.addAction(log_filter_action)
+        access_log_action = QAction(tr('Access log summary'), self)
+        access_log_action.triggered.connect(self.on_access_log_summary)
+        logs_menu.addAction(access_log_action)
+        logs_menu.addSeparator()
+        curl_code_action = QAction(tr('curl → code…'), self)
+        curl_code_action.triggered.connect(self.on_curl_to_code)
+        logs_menu.addAction(curl_code_action)
+
+        generate_menu = tools_menu.addMenu(tr('Generate'))
+        insert_uuid_action = QAction(tr('Insert UUID v4'), self)
+        insert_uuid_action.setShortcut(QKeySequence("Ctrl+Alt+U"))
+        insert_uuid_action.triggered.connect(self.on_insert_uuid)
+        generate_menu.addAction(insert_uuid_action)
+        copy_uuid_action = QAction(tr('Copy UUID v4'), self)
+        copy_uuid_action.triggered.connect(self.on_copy_uuid)
+        generate_menu.addAction(copy_uuid_action)
+        insert_uuid7_action = QAction(tr('Insert UUID v7'), self)
+        insert_uuid7_action.triggered.connect(self.on_insert_uuid7)
+        generate_menu.addAction(insert_uuid7_action)
+        copy_uuid7_action = QAction(tr('Copy UUID v7'), self)
+        copy_uuid7_action.triggered.connect(self.on_copy_uuid7)
+        generate_menu.addAction(copy_uuid7_action)
+        generate_menu.addSeparator()
+        password_action = QAction(tr('Random password…'), self)
+        password_action.triggered.connect(self.on_random_password)
+        generate_menu.addAction(password_action)
+        hex_token_action = QAction(tr('Random hex token…'), self)
+        hex_token_action.triggered.connect(
+            lambda _checked=False: self.on_random_token("hex")
+        )
+        generate_menu.addAction(hex_token_action)
+        base64_token_action = QAction(tr('Random Base64 token…'), self)
+        base64_token_action.triggered.connect(
+            lambda _checked=False: self.on_random_token("base64")
+        )
+        generate_menu.addAction(base64_token_action)
+        random_port_action = QAction(tr('Random port'), self)
+        random_port_action.triggered.connect(self.on_random_port)
+        generate_menu.addAction(random_port_action)
+
+        hash_menu = tools_menu.addMenu(tr('Hashes'))
+        for algorithm, label in (
+            ("md5", "MD5"),
+            ("sha1", "SHA-1"),
+            ("sha256", "SHA-256"),
+            ("sha512", "SHA-512"),
+        ):
+            action = QAction(trf('{algorithm}: copy hash', algorithm=label), self)
+            action.triggered.connect(
+                lambda _checked=False, name=algorithm, text=label: self.on_hash(
+                    name, text
+                )
+            )
+            hash_menu.addAction(action)
+        hash_menu.addSeparator()
+        ssh_action = QAction(tr('SSH key fingerprint'), self)
+        ssh_action.triggered.connect(self.on_ssh_fingerprints)
+        hash_menu.addAction(ssh_action)
+        certificate_action = QAction(tr('Certificate info'), self)
+        certificate_action.triggered.connect(self.on_certificate_info)
+        hash_menu.addAction(certificate_action)
+        hash_menu.addSeparator()
+        for algorithm, label in (
+            ("sha1", "HMAC-SHA1"),
+            ("sha256", "HMAC-SHA256"),
+            ("sha512", "HMAC-SHA512"),
+        ):
+            action = QAction(trf('{algorithm}…', algorithm=label), self)
+            action.triggered.connect(
+                lambda _checked=False, name=algorithm, text=label: self.on_hmac(
+                    name, text
+                )
+            )
+            hash_menu.addAction(action)
+
+        linux_menu = tools_menu.addMenu(tr('Linux'))
+        chmod_action = QAction(tr('chmod calculator…'), self)
+        chmod_action.triggered.connect(self.on_chmod_calculator)
+        linux_menu.addAction(chmod_action)
+        cron_action = QAction(tr('Cron expression…'), self)
+        cron_action.triggered.connect(self.on_cron_expression)
+        linux_menu.addAction(cron_action)
+
+        tools_menu.addSeparator()
+        jwt_action = QAction(tr('Decode JWT'), self)
+        jwt_action.triggered.connect(self.on_decode_jwt)
+        tools_menu.addAction(jwt_action)
+        timestamp_action = QAction(tr('Timestamp converter…'), self)
+        timestamp_action.triggered.connect(self.on_convert_timestamp)
+        tools_menu.addAction(timestamp_action)
+        self.compare_menu = tools_menu.addMenu(tr('Compare with tab'))
+        self.compare_menu.aboutToShow.connect(self.populate_compare_menu)
+        self.compare_panes_action = QAction(tr('Highlight differences'), self)
+        self.compare_panes_action.setCheckable(True)
+        self.compare_panes_action.setShortcut(QKeySequence("Ctrl+Alt+D"))
+        self.compare_panes_action.setToolTip(
+            tr('Highlight lines that differ from the other pane in yellow')
+        )
+        self.compare_panes_action.toggled.connect(self.on_split_diff_toggled)
+        tools_menu.addAction(self.compare_panes_action)
+        self.side_diff_action = QAction(tr('Side-by-side diff'), self)
+        self.side_diff_action.setCheckable(True)
+        self.side_diff_action.setShortcut(QKeySequence("Ctrl+Alt+Shift+D"))
+        self.side_diff_action.setToolTip(
+            tr('Show or hide the comparison panel at the bottom')
+        )
+        self.side_diff_action.toggled.connect(self.on_side_diff_toggled)
+        tools_menu.addAction(self.side_diff_action)
+        encryption_menu = tools_menu.addMenu(tr('Encryption'))
+        encrypt_action = QAction(tr('Encrypt tab…'), self)
+        encrypt_action.triggered.connect(self.on_encrypt_tab)
+        encryption_menu.addAction(encrypt_action)
+        lock_action = QAction(tr('Lock tab now'), self)
+        lock_action.triggered.connect(self.on_lock_tab_now)
+        encryption_menu.addAction(lock_action)
+        unlock_action = QAction(tr('Unlock tab'), self)
+        unlock_action.triggered.connect(self.on_unlock_tab)
+        encryption_menu.addAction(unlock_action)
+        encryption_menu.addSeparator()
+        remove_encryption_action = QAction(tr('Remove encryption…'), self)
+        remove_encryption_action.triggered.connect(self.on_remove_encryption)
+        encryption_menu.addAction(remove_encryption_action)
+        tools_menu.addSeparator()
+        export_tabs_action = QAction(tr('Export all tabs…'), self)
+        export_tabs_action.triggered.connect(self.on_export_tabs)
+        tools_menu.addAction(export_tabs_action)
 
         tab_menu = menu_bar.addMenu(tr('Tab'))
         rename_action = QAction(tr('Rename'), self)
@@ -2360,13 +7413,24 @@ class DevopsNotepad(QMainWindow):
         tab_menu.addAction(self.reopen_action)
         tab_menu.addSeparator()
         prev_action = QAction(tr('Previous tab'), self)
-        prev_action.setShortcut(QKeySequence("Ctrl+PgUp"))
+        prev_action.setShortcuts(
+            [QKeySequence("Ctrl+PgUp"), QKeySequence("Ctrl+Shift+Tab")]
+        )
         prev_action.triggered.connect(lambda: self.step_tab(-1))
         tab_menu.addAction(prev_action)
         next_action = QAction(tr('Next tab'), self)
-        next_action.setShortcut(QKeySequence("Ctrl+PgDown"))
+        next_action.setShortcuts(
+            [QKeySequence("Ctrl+PgDown"), QKeySequence("Ctrl+Tab")]
+        )
         next_action.triggered.connect(lambda: self.step_tab(1))
         tab_menu.addAction(next_action)
+        for number in range(1, 10):
+            jump_action = QAction(self)
+            jump_action.setShortcut(QKeySequence(f"Ctrl+{number}"))
+            jump_action.triggered.connect(
+                lambda _checked=False, n=number: self.select_tab_number(n)
+            )
+            self.addAction(jump_action)
 
         view_menu = menu_bar.addMenu(tr('View'))
         view_menu.addAction(self.preview_action)
@@ -2375,6 +7439,14 @@ class DevopsNotepad(QMainWindow):
         self.wrap_action.setChecked(self.word_wrap)
         self.wrap_action.setToolTip(tr('Wrap long lines to the window width'))
         self.wrap_action.toggled.connect(self.on_word_wrap_toggled)
+        self.lint_action = QAction(tr('Highlight indentation errors'), self)
+        self.lint_action.setCheckable(True)
+        self.lint_action.setChecked(self.lint_highlight)
+        self.lint_action.setToolTip(
+            tr('Underline indentation that is invalid or mixes tabs and spaces')
+        )
+        self.lint_action.toggled.connect(self.on_lint_toggled)
+        view_menu.addAction(self.lint_action)
         self.image_split_action = QAction(tr('Text + screenshot'), self)
         self.image_split_action.setCheckable(True)
         self.image_split_action.setToolTip(tr('Split screen: note and screenshot'))
@@ -2452,6 +7524,20 @@ class DevopsNotepad(QMainWindow):
             lambda: self.apply_font_size(DEFAULT_FONT_SIZE)
         )
         settings_menu.addAction(reset_zoom_action)
+        font_action = QAction(tr('Editor font…'), self)
+        font_action.triggered.connect(self.on_choose_font)
+        settings_menu.addAction(font_action)
+        accent_action = QAction(tr('Accent color…'), self)
+        accent_action.triggered.connect(self.on_choose_accent)
+        settings_menu.addAction(accent_action)
+        reset_accent_action = QAction(tr('Reset accent color'), self)
+        reset_accent_action.triggered.connect(self.on_reset_accent)
+        settings_menu.addAction(reset_accent_action)
+        self.compact_action = QAction(tr('Compact mode'), self)
+        self.compact_action.setCheckable(True)
+        self.compact_action.setChecked(bool(self.compact))
+        self.compact_action.toggled.connect(self.apply_compact)
+        settings_menu.addAction(self.compact_action)
         settings_menu.addSeparator()
         settings_menu.addAction(self.wrap_action)
         settings_menu.addAction(self.keep_action)
@@ -2525,6 +7611,12 @@ class DevopsNotepad(QMainWindow):
             return False
         return system_prefers_dark()
 
+    def current_palette(self):
+        palette = editor_palette(self.dark)
+        if self.accent_color and QColor(self.accent_color).isValid():
+            palette["accent"] = self.accent_color
+        return palette
+
     def sync_theme_ui(self):
         for theme_id, action in self.theme_actions.items():
             action.setChecked(theme_id == self.theme)
@@ -2532,12 +7624,12 @@ class DevopsNotepad(QMainWindow):
     def apply_theme(self, theme, save=True):
         self.theme = theme
         self.dark = self.resolve_dark()
-        palette = editor_palette(self.dark)
+        palette = self.current_palette()
         alpha = self.opacity_value / 100.0
         app = QApplication.instance()
         if app is not None:
-            app.setPalette(build_palette(self.dark))
-        self.setStyleSheet(app_stylesheet(palette, alpha))
+            app.setPalette(build_palette(self.dark, self.accent_color))
+        self.setStyleSheet(app_stylesheet(palette, alpha, self.compact))
         self.token_formats = build_token_formats(
             "monokai" if self.dark else "friendly"
         )
@@ -2545,11 +7637,13 @@ class DevopsNotepad(QMainWindow):
         for note in self.tabs:
             note["editor"].apply_theme(palette, alpha)
             note["highlighter"].set_formats(self.token_formats)
+            self.refresh_lint(note)
             if note.get("preview") is not None:
                 note["preview"].setStyleSheet(preview_stylesheet(palette, alpha))
                 note["preview_dirty"] = True
                 if note.get("show_preview"):
                     self.refresh_preview(note)
+        self.style_diff_panel(palette, alpha)
 
         self.updating_ui = True
         try:
@@ -2581,6 +7675,67 @@ class DevopsNotepad(QMainWindow):
             )
             self.schedule_save()
 
+    def apply_font_family(self, family, save=True):
+        self.font_family = family or ""
+        if self.font_family:
+            self.editor_font.setFamily(self.font_family)
+        else:
+            self.editor_font = QFontDatabase.systemFont(
+                QFontDatabase.SystemFont.FixedFont
+            )
+            self.editor_font.setPointSize(self.font_size)
+        for note in self.tabs:
+            note["editor"].apply_font(self.editor_font)
+            self.update_image_pane(note)
+        if save:
+            self.status_left.setText(
+                trf('Editor font: {family}', family=self.font_family or tr('system'))
+            )
+            self.schedule_save()
+
+    def on_choose_font(self):
+        current = QFont(self.editor_font)
+        current.setPointSize(self.font_size)
+        font, accepted = QFontDialog.getFont(current, self, tr('Editor font'))
+        if not accepted:
+            return
+        self.apply_font_family(font.family())
+
+    def on_choose_accent(self):
+        palette = self.current_palette()
+        initial = QColor(self.accent_color or palette["accent"])
+        color = QColorDialog.getColor(initial, self, tr('Accent color'))
+        if not color.isValid():
+            return
+        self.accent_color = color.name()
+        self.apply_theme(self.theme, save=False)
+        self.status_left.setText(
+            trf('Accent color: {color}', color=self.accent_color)
+        )
+        self.schedule_save()
+
+    def on_reset_accent(self):
+        self.accent_color = ""
+        self.apply_theme(self.theme, save=False)
+        self.status_left.setText(tr('Accent color reset'))
+        self.schedule_save()
+
+    def apply_compact(self, enabled, save=True):
+        self.compact = bool(enabled)
+        if hasattr(self, "top_layout"):
+            if self.compact:
+                self.top_layout.setContentsMargins(5, 3, 5, 3)
+                self.top_layout.setSpacing(3)
+            else:
+                self.top_layout.setContentsMargins(9, 7, 9, 7)
+                self.top_layout.setSpacing(6)
+        self.apply_theme(self.theme, save=False)
+        if save:
+            self.status_left.setText(
+                tr('Compact mode on') if self.compact else tr('Compact mode off')
+            )
+            self.schedule_save()
+
     def on_opacity_changed(self, value):
         self.opacity_value = self._clamp(int(value), MIN_OPACITY, 100)
         self.apply_opacity()
@@ -2601,9 +7756,9 @@ class DevopsNotepad(QMainWindow):
 
     def apply_opacity(self):
         """Repaint the background for the current opacity without touching the text."""
-        palette = editor_palette(self.dark)
+        palette = self.current_palette()
         alpha = self.opacity_value / 100.0
-        self.setStyleSheet(app_stylesheet(palette, alpha))
+        self.setStyleSheet(app_stylesheet(palette, alpha, self.compact))
         for note in self.tabs:
             note["editor"].apply_theme(palette, alpha)
             preview = note.get("preview")
@@ -2612,6 +7767,7 @@ class DevopsNotepad(QMainWindow):
                 note["preview_dirty"] = True
                 if note.get("show_preview"):
                     self.refresh_preview(note)
+        self.style_diff_panel(palette, alpha)
 
     def on_word_wrap_toggled(self, checked):
         self.word_wrap = bool(checked)
@@ -2628,7 +7784,59 @@ class DevopsNotepad(QMainWindow):
             )
             self.schedule_save()
 
+    def schedule_lint(self, note):
+        timer = note.get("lint_timer")
+        if timer is None:
+            return
+        if not self.lint_highlight:
+            note["editor"].clear_lint_selections()
+            return
+        timer.start()
+
+    def refresh_lint(self, note):
+        """Recompute indentation marks for one tab."""
+        if note not in self.tabs:
+            return
+        editor = note.get("editor")
+        if editor is None:
+            return
+        if not self.lint_highlight:
+            editor.clear_lint_selections()
+            return
+        language = note.get("language") or ""
+        editor.set_lint_marks(
+            indentation_issues(editor.toPlainText(), language)
+        )
+
+    def on_lint_toggled(self, checked):
+        self.lint_highlight = bool(checked)
+        for note in self.tabs:
+            if self.lint_highlight:
+                self.refresh_lint(note)
+            else:
+                note["editor"].clear_lint_selections()
+        if not self.updating_ui:
+            self.status_left.setText(
+                tr('Indentation highlighting on')
+                if self.lint_highlight
+                else tr('Indentation highlighting off')
+            )
+            self.schedule_save()
+
     # --------------------------------------------------------- tabs
+
+    @staticmethod
+    def note_has_content(note):
+        """Whether a tab carries any information worth colouring."""
+        editor = note.get("editor")
+        if editor is not None and editor.toPlainText().strip():
+            return True
+        if note.get("screenshots"):
+            return True
+        return bool(note.get("show_image"))
+
+    def note_tab_colored(self, note):
+        return self.note_has_content(note) or bool(note.get("custom_color"))
 
     def refresh_tab_colors(self):
         for pane in ("left", "right"):
@@ -2639,10 +7847,18 @@ class DevopsNotepad(QMainWindow):
                 if note is not None:
                     notes.append(note)
             bar = widget.tabBar()
+            colors = []
+            for note in notes:
+                colored = self.note_tab_colored(note)
+                note["_tab_colored"] = colored
+                colors.append(
+                    (note.get("color") or "#4a90e2") if colored else ""
+                )
             bar.set_colors(
-                [note.get("color") or "#4a90e2" for note in notes],
+                colors,
                 [note["id"] for note in notes],
             )
+
             for index, note in enumerate(notes):
                 language = note.get("language") or tr('text')
                 widget.setTabToolTip(
@@ -2681,8 +7897,12 @@ class DevopsNotepad(QMainWindow):
         return note["editor"] if note is not None else None
 
     def unique_title(self, title, exclude=None):
-        """Unique tab name: on a duplicate add a «(N)» suffix."""
-        base = (title or "").strip() or tr('Buffer')
+        """Unique tab name: on a duplicate add a «(N)» suffix.
+
+        Names are limited to MAX_TAB_TITLE_LENGTH characters, including the
+        suffix, so long names still get a visible duplicate marker.
+        """
+        base = clamp_tab_title(title) or tr('Buffer')
         used = {
             (note.get("title") or "").strip().lower()
             for note in self.tabs
@@ -2698,9 +7918,13 @@ class DevopsNotepad(QMainWindow):
         else:
             stem = base
             number = 2
-        while f"{stem} ({number})".lower() in used:
+        while True:
+            suffix = f" ({number})"
+            prefix = stem[:max(1, MAX_TAB_TITLE_LENGTH - len(suffix))].rstrip()
+            candidate = f"{prefix}{suffix}"
+            if candidate.lower() not in used:
+                return candidate
             number += 1
-        return f"{stem} ({number})"
 
     def add_tab(
         self,
@@ -2708,6 +7932,7 @@ class DevopsNotepad(QMainWindow):
         content="",
         language="yaml",
         color=None,
+        custom_color=False,
         show_preview=False,
         screenshots=None,
         show_image=False,
@@ -2719,6 +7944,8 @@ class DevopsNotepad(QMainWindow):
         cursor=None,
         scroll=None,
         splitter_sizes=None,
+        encoding=DEFAULT_TEXT_ENCODING,
+        file_path="",
     ):
         title = self.unique_title(title or tr('Buffer'))
         note = {
@@ -2726,7 +7953,10 @@ class DevopsNotepad(QMainWindow):
             "title": title,
             "language": "",
             "language_locked": bool(language_locked),
+            "encoding": encoding or DEFAULT_TEXT_ENCODING,
+            "file_path": str(file_path or ""),
             "color": color or TAB_COLORS[len(self.tabs) % len(TAB_COLORS)],
+            "custom_color": bool(custom_color),
             "show_preview": False,
             "preview": None,
             "preview_dirty": True,
@@ -2836,6 +8066,13 @@ class DevopsNotepad(QMainWindow):
             lambda n=note: self._delayed_preview(n)
         )
 
+        note["lint_timer"] = QTimer(self)
+        note["lint_timer"].setSingleShot(True)
+        note["lint_timer"].setInterval(LINT_DELAY_MS)
+        note["lint_timer"].timeout.connect(
+            lambda n=note: self.refresh_lint(n)
+        )
+
         self.set_language(note, language or "", update_combo=False)
         note["editor"].textChanged.connect(
             lambda n=note: self.on_editor_changed(n)
@@ -2910,6 +8147,8 @@ class DevopsNotepad(QMainWindow):
                 self.lang_combo.setCurrentIndex(max(0, index))
             finally:
                 self.updating_ui = False
+        if self.lint_highlight:
+            self.schedule_lint(note)
 
     def on_tab_changed(self, index, pane="left"):
         if self._closing:
@@ -2944,6 +8183,14 @@ class DevopsNotepad(QMainWindow):
             self.update_window_title()
         finally:
             self.updating_ui = False
+        self.schedule_split_diff()
+        note = self.note_for_index(index, pane)
+        if (
+            note is not None
+            and note.get("locked")
+            and not self._suppress_lock_prompt
+        ):
+            QTimer.singleShot(0, lambda n=note: self.prompt_unlock(n))
 
     def update_window_title(self):
         """Window title: buffer name, modification marker and pane."""
@@ -2975,27 +8222,20 @@ class DevopsNotepad(QMainWindow):
             editor.verticalScrollBar().setValue(scroll)
         sizes = note.get("_pending_splitter_sizes")
         note["_pending_splitter_sizes"] = None
-        if isinstance(sizes, list) and len(sizes) == note["splitter"].count():
-            note["splitter"].setSizes([max(60, int(size)) for size in sizes])
+        if isinstance(sizes, list) and sizes and note["splitter"].count():
+            count = note["splitter"].count()
+            adjusted = list(sizes[:count])
+            while len(adjusted) < count:
+                # Keep the last widget (the preview) at the end.
+                adjusted.insert(max(0, len(adjusted) - 1), 0)
+            note["splitter"].setSizes([max(60, int(size)) for size in adjusted])
 
     def on_cursor_moved(self, note):
         if note is not self.current_note():
             return
-        cursor = note["editor"].textCursor()
-        line = cursor.blockNumber() + 1
-        column = cursor.positionInBlock() + 1
         if note.get("dirty"):
-            self.status_left.setText(
-                trf(
-                    'Unsaved changes…   Line {line}, column {column}',
-                    line=line,
-                    column=column,
-                )
-            )
-        else:
-            self.status_left.setText(
-                trf('Line {line}, column {column}', line=line, column=column)
-            )
+            self.status_left.setText(tr('Unsaved changes…'))
+        self.update_counts(note)
 
     def on_splitter_moved(self, note):
         # Pane sizes are stored in separate fields; the content has not changed.
@@ -3007,6 +8247,9 @@ class DevopsNotepad(QMainWindow):
         note = self.current_note()
         if note is None:
             return
+        text = clamp_tab_title(text)
+        if text != self.title_entry.text():
+            self.title_entry.setText(text)
         note["title"] = text
         self._title_edit_note = note
         pane_widget = self.pane_widget(note.get("pane", "left"))
@@ -3066,6 +8309,11 @@ class DevopsNotepad(QMainWindow):
         index = (widget.currentIndex() + delta) % count
         widget.setCurrentIndex(index)
 
+    def select_tab_number(self, number):
+        widget = self.pane_widget(self.current_pane())
+        if 1 <= number <= widget.count():
+            widget.setCurrentIndex(number - 1)
+
     def on_new_tab(self):
         self.add_tab(
             title=trf('Buffer {number}', number=len(self.tabs) + 1),
@@ -3075,6 +8323,15 @@ class DevopsNotepad(QMainWindow):
         )
         self.schedule_save()
         self.title_entry.setFocus()
+
+    def on_new_tab_in_pane(self, pane):
+        self.active_pane = pane if pane in ("left", "right") else "left"
+        if pane == "right" and not self.split_view:
+            # Showing the right pane already creates one buffer in it.
+            self.set_split_view(True)
+            self.title_entry.setFocus()
+            return
+        self.on_new_tab()
 
     # --------------------------------------------------- files and export
 
@@ -3088,10 +8345,244 @@ class DevopsNotepad(QMainWindow):
         for path in paths:
             if self.open_path_in_new_tab(path):
                 opened += 1
-        if opened:
+        if opened > 1:
             self.status_left.setText(
                 trf('Files opened: {count}', count=opened)
             )
+
+    def remember_recent_file(self, path):
+        path = str(Path(path))
+        self.recent_files = [item for item in self.recent_files if item != path]
+        self.recent_files.insert(0, path)
+        self.recent_files = self.recent_files[:10]
+        self.update_recent_menu()
+        self.schedule_save()
+
+    def update_recent_menu(self):
+        menu = getattr(self, "recent_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        existing = [path for path in self.recent_files if Path(path).exists()]
+        if not existing:
+            empty = menu.addAction(tr('No recent files'))
+            empty.setEnabled(False)
+            return
+        for path in existing:
+            action = menu.addAction(Path(path).name)
+            action.setToolTip(path)
+            action.triggered.connect(
+                lambda _checked=False, p=path: self.open_recent_file(p)
+            )
+        menu.addSeparator()
+        clear = menu.addAction(tr('Clear recent files'))
+        clear.triggered.connect(self.clear_recent_files)
+
+    def open_recent_file(self, path):
+        self.open_path_in_new_tab(path)
+
+    def clear_recent_files(self):
+        self.recent_files = []
+        self.update_recent_menu()
+        self.status_left.setText(tr('Recent files cleared'))
+        self.schedule_save()
+
+    # ------------------------------------------------------------- snapshots
+
+    def list_snapshots(self):
+        if not SNAPSHOTS_DIR.exists():
+            return []
+        return sorted(
+            SNAPSHOTS_DIR.glob("snapshot-*.json"),
+            key=lambda path: path.name,
+            reverse=True,
+        )
+
+    def populate_snapshots_menu(self):
+        menu = getattr(self, "snapshots_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        create = menu.addAction(tr('Create snapshot now'))
+        create.triggered.connect(self.create_snapshot)
+        menu.addSeparator()
+        snapshots = self.list_snapshots()
+        if not snapshots:
+            empty = menu.addAction(tr('No snapshots yet'))
+            empty.setEnabled(False)
+        else:
+            for path in snapshots[:SNAPSHOT_LIMIT]:
+                stamp = path.stem[len("snapshot-"):]
+                try:
+                    label = datetime.strptime(
+                        stamp.split("-")[0] + "-" + stamp.split("-")[1],
+                        "%Y%m%d-%H%M%S",
+                    ).strftime("%Y-%m-%d %H:%M:%S")
+                except (ValueError, IndexError):
+                    label = stamp
+                action = menu.addAction(label)
+                action.triggered.connect(
+                    lambda _checked=False, p=path: self.restore_snapshot(p)
+                )
+        menu.addSeparator()
+        open_folder = menu.addAction(tr('Open snapshots folder'))
+        open_folder.triggered.connect(self.on_open_snapshots_dir)
+
+    def create_snapshot(self):
+        self.save_state()
+        try:
+            SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            target = SNAPSHOTS_DIR / f"snapshot-{stamp}.json"
+            counter = 2
+            while target.exists():
+                target = SNAPSHOTS_DIR / f"snapshot-{stamp}-{counter}.json"
+                counter += 1
+            shutil.copy2(DATA_FILE, target)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+            for old in self.list_snapshots()[SNAPSHOT_LIMIT:]:
+                old.unlink(missing_ok=True)
+            self.status_left.setText(
+                trf('Snapshot created: {name}', name=target.name)
+            )
+            return target
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                tr('Snapshots'),
+                trf('Failed to create a snapshot: {error}', error=exc),
+            )
+            return None
+
+    def on_open_snapshots_dir(self):
+        SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(SNAPSHOTS_DIR)))
+        self.status_left.setText(
+            trf('Snapshots folder opened: {path}', path=SNAPSHOTS_DIR)
+        )
+
+    def restore_snapshot(self, path):
+        path = Path(path)
+        if not path.exists():
+            return
+        answer = QMessageBox.question(
+            self,
+            tr('Restore snapshot'),
+            trf(
+                'Restore the session from «{name}»? Current tabs will be replaced.',
+                name=path.name,
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            tabs_state = state.get("tabs", [])
+            if not isinstance(tabs_state, list):
+                raise ValueError(tr('JSON root is not an object'))
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                tr('Restore snapshot'),
+                trf('Failed to restore the snapshot: {error}', error=exc),
+            )
+            return
+        # Keep the current session recoverable before replacing it.
+        self.create_snapshot()
+        self._suppress_lock_prompt = True
+        self._closing = True
+        try:
+            for note in list(self.tabs):
+                note["detect_timer"].stop()
+                note["preview_timer"].stop()
+                widget = self.pane_widget(note.get("pane", "left"))
+                index = widget.indexOf(note["splitter"])
+                if index >= 0:
+                    widget.removeTab(index)
+                note["splitter"].deleteLater()
+            self.tabs = []
+            self._closed_notes = []
+            self._split_hidden_ids = []
+            self._split_hidden_active_id = None
+            self.split_view = False
+            self.pane_widget("right").setVisible(False)
+            self.split_editor_action.blockSignals(True)
+            self.split_editor_action.setChecked(False)
+            self.split_editor_action.blockSignals(False)
+            for tab_data in tabs_state:
+                if not isinstance(tab_data, dict):
+                    continue
+                note_id = tab_data.get("id")
+                if (
+                    not isinstance(note_id, str)
+                    or not note_id
+                    or any(note["id"] == note_id for note in self.tabs)
+                ):
+                    note_id = None
+                note = self.add_tab(
+                    title=tab_data.get("title") or tr('Buffer'),
+                    content=tab_data.get("content", ""),
+                    language=tab_data.get("language", ""),
+                    color=tab_data.get("color"),
+                    custom_color=bool(tab_data.get("custom_color", False)),
+                    show_preview=bool(tab_data.get("preview", False)),
+                    screenshots=tab_data.get("screenshots", []),
+                    show_image=bool(tab_data.get("show_image", False)),
+                    pane=tab_data.get("pane", "left"),
+                    select=False,
+                    note_id=note_id,
+                    language_locked=bool(tab_data.get("language_locked", False)),
+                    screenshot_index=tab_data.get("screenshot_index", 0),
+                    cursor=tab_data.get("cursor"),
+                    scroll=tab_data.get("scroll"),
+                    splitter_sizes=tab_data.get("splitter_sizes"),
+                    encoding=tab_data.get("encoding") or DEFAULT_TEXT_ENCODING,
+                    file_path=tab_data.get("file_path", ""),
+                )
+                encrypted = tab_data.get("encrypted")
+                if (
+                    isinstance(encrypted, dict)
+                    and isinstance(encrypted.get("salt"), str)
+                    and isinstance(encrypted.get("token"), str)
+                    and encrypted["salt"]
+                    and encrypted["token"]
+                ):
+                    self.apply_encrypted_state(note, encrypted)
+            if not self.tabs:
+                self.add_tab(
+                    title=tr('Buffer 1'), content="", language="", select=False
+                )
+            if self.pane_widget("right").count() > 0:
+                self.split_view = True
+                self.pane_widget("right").setVisible(True)
+                self.split_editor_action.blockSignals(True)
+                self.split_editor_action.setChecked(True)
+                self.split_editor_action.blockSignals(False)
+                right_page = self._clamp(
+                    int(state.get("active_right", 0)),
+                    0,
+                    self.pane_widget("right").count() - 1,
+                )
+                self.pane_widget("right").setCurrentIndex(right_page)
+            left_page = self._clamp(
+                int(state.get("active", 0)), 0, self.tabs_widget.count() - 1
+            )
+            self.tabs_widget.setCurrentIndex(left_page)
+            self.active_pane = "left"
+            self.refresh_tab_colors()
+        finally:
+            self._closing = False
+            self._suppress_lock_prompt = False
+        self.on_tab_changed(self.tabs_widget.currentIndex(), "left")
+        self.schedule_save()
+        self.status_left.setText(
+            trf('Snapshot restored: {name}', name=path.name)
+        )
 
     def open_path_in_new_tab(self, path, pane=None, show_errors=True):
         """Open a text file or image in a new tab."""
@@ -3145,22 +8636,27 @@ class DevopsNotepad(QMainWindow):
                     )
                 )
             return None
-        for encoding in ("utf-8-sig", "utf-8", "cp1251"):
-            try:
-                text = raw.decode(encoding)
-                break
-            except UnicodeDecodeError:
-                text = None
-        if text is None:
-            text = raw.decode("utf-8", errors="replace")
+        text, encoding = decode_text_bytes(raw)
         language = language_for_path(path)
-        return self.add_tab(
+        note = self.add_tab(
             title=path.stem or path.name or tr('File'),
             content=text,
             language=language or "",
             pane=pane,
             language_locked=language is not None,
+            encoding=encoding,
+            file_path=str(path),
         )
+        self.remember_recent_file(path)
+        if show_errors:
+            self.status_left.setText(
+                trf(
+                    'Opened {name} ({encoding})',
+                    name=path.name,
+                    encoding=tr(encoding_label(encoding)),
+                )
+            )
+        return note
 
     def on_files_dropped(self, urls, pane=None):
         opened = 0
@@ -3169,7 +8665,7 @@ class DevopsNotepad(QMainWindow):
                 continue
             if self.open_path_in_new_tab(url.toLocalFile(), pane=pane):
                 opened += 1
-        if opened:
+        if opened > 1:
             self.status_left.setText(
                 trf('Files opened: {count}', count=opened)
             )
@@ -3178,15 +8674,23 @@ class DevopsNotepad(QMainWindow):
         note = self.current_note()
         if note is None:
             return
+        if note.get("locked"):
+            QMessageBox.information(
+                self,
+                tr('Saving'),
+                tr('Unlock the tab before saving it to a file.'),
+            )
+            return
         content = note["editor"].toPlainText()
         language = note.get("language") or detect_language(content)
         extension = save_extension_for_language(language)
         safe_title = re.sub(r"[\\/:*?\"<>|]+", "_", note.get("title") or tr('Buffer'))
         filters, selected = save_filters(extension)
+        initial = note.get("file_path") or (safe_title + extension)
         path, selected = QFileDialog.getSaveFileName(
             self,
             tr('Save to file'),
-            safe_title + extension,
+            initial,
             filters,
             selected,
         )
@@ -3195,18 +8699,196 @@ class DevopsNotepad(QMainWindow):
         path = Path(path)
         if not path.suffix:
             path = path.with_suffix(filter_extension(selected, filters) or extension)
+        codec = self.write_text_file(note, path, content)
+        if codec is None:
+            return
+        self.status_left.setText(
+            trf(
+                'Saved to {path} ({encoding})',
+                path=path,
+                encoding=tr(encoding_label(codec)),
+            )
+        )
+        self.remember_recent_file(path)
+
+    def write_text_file(self, note, path, content):
+        """Write text using the tab's encoding; returns the codec used."""
+        codec = note.get("encoding") or DEFAULT_TEXT_ENCODING
         try:
-            path.write_text(content, encoding="utf-8")
+            data = content.encode(codec)
+        except UnicodeEncodeError:
+            answer = QMessageBox.question(
+                self,
+                tr('Saving'),
+                trf(
+                    'Some characters cannot be represented in {encoding}.\n'
+                    'Save as UTF-8 instead?',
+                    encoding=tr(encoding_label(codec)),
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return None
+            codec = DEFAULT_TEXT_ENCODING
+            data = content.encode(codec)
+        try:
+            path.write_bytes(data)
         except OSError as exc:
             QMessageBox.warning(
                 self,
                 tr('Saving'),
                 trf('Failed to write file:\n{error}', error=exc),
             )
-            return
-        self.status_left.setText(
-            trf('Saved to {path}', path=path)
+            return None
+        note["encoding"] = codec
+        note["file_path"] = str(path)
+        return codec
+
+    def select_encoding(self, title, prompt, current=None):
+        """Ask for one of TEXT_ENCODINGS; returns a codec or None."""
+        raw_labels = [label for label, _codec in TEXT_ENCODINGS]
+        shown = [tr(label) for label in raw_labels]
+        current_label = ENCODING_LABELS.get(
+            current or "", current or DEFAULT_TEXT_ENCODING
         )
+        try:
+            index = raw_labels.index(current_label)
+        except ValueError:
+            index = 0
+        choice, accepted = QInputDialog.getItem(
+            self, title, prompt, shown, index, False
+        )
+        if not accepted:
+            return None
+        try:
+            return TEXT_ENCODINGS[shown.index(choice)][1]
+        except ValueError:
+            return None
+
+    def on_detect_encoding(self):
+        note = self.current_note()
+        if note is None:
+            return
+        path = note.get("file_path")
+        if not path or not Path(path).exists():
+            QMessageBox.information(
+                self,
+                tr('Encoding'),
+                tr('The buffer text is stored as UTF-8 in notes.json.'),
+            )
+            return
+        try:
+            _text, codec = decode_text_bytes(Path(path).read_bytes())
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                tr('Encoding'),
+                trf(
+                    'Failed to read {name}: {error}',
+                    name=Path(path).name,
+                    error=exc,
+                ),
+            )
+            return
+        note["encoding"] = codec
+        self.schedule_save()
+        QMessageBox.information(
+            self,
+            tr('Encoding'),
+            trf(
+                'Detected encoding: {encoding}',
+                encoding=tr(encoding_label(codec)),
+            ),
+        )
+
+    def on_reopen_with_encoding(self):
+        note = self.current_note()
+        if note is None:
+            return
+        path = note.get("file_path")
+        if not path or not Path(path).exists():
+            QMessageBox.information(
+                self,
+                tr('Reopen with encoding'),
+                tr('This tab was not opened from a file.'),
+            )
+            return
+        codec = self.select_encoding(
+            tr('Reopen with encoding'),
+            tr('Encoding for this file:'),
+            note.get("encoding"),
+        )
+        if not codec:
+            return
+        try:
+            raw = Path(path).read_bytes()
+        except OSError as exc:
+            QMessageBox.warning(
+                self,
+                tr('Reopen with encoding'),
+                trf(
+                    'Failed to read {name}: {error}',
+                    name=Path(path).name,
+                    error=exc,
+                ),
+            )
+            return
+        try:
+            text = raw.decode(codec)
+        except UnicodeDecodeError:
+            text = raw.decode(codec, errors="replace")
+            QMessageBox.warning(
+                self,
+                tr('Reopen with encoding'),
+                trf(
+                    'Some bytes do not match {encoding}; '
+                    'replacement characters were inserted.',
+                    encoding=tr(encoding_label(codec)),
+                ),
+            )
+        note["encoding"] = codec
+        editor = note["editor"]
+        editor.blockSignals(True)
+        try:
+            editor.setPlainText(text)
+        finally:
+            editor.blockSignals(False)
+        note["dirty"] = False
+        note["_saved_dict"] = None
+        self.update_counts(note)
+        self.refresh_tab_colors()
+        if note.get("show_preview"):
+            self.ensure_preview(note)
+            self.schedule_preview(note)
+        self.status_left.setText(
+            trf(
+                'File re-opened as {encoding}',
+                encoding=tr(encoding_label(codec)),
+            )
+        )
+        self.schedule_save()
+
+    def on_save_with_encoding(self):
+        note = self.current_note()
+        if note is None:
+            return
+        if note.get("locked"):
+            QMessageBox.information(
+                self,
+                tr('Saving'),
+                tr('Unlock the tab before saving it to a file.'),
+            )
+            return
+        codec = self.select_encoding(
+            tr('Save with encoding'),
+            tr('Encoding for saving:'),
+            note.get("encoding"),
+        )
+        if not codec:
+            return
+        note["encoding"] = codec
+        self.on_save_as()
 
     def on_shortcuts(self):
         QMessageBox.information(
@@ -3225,7 +8907,9 @@ class DevopsNotepad(QMainWindow):
                'Ctrl+Alt+C — copy screenshot<br>'
                'Ctrl++ / Ctrl+- / Ctrl+0 — font size<br>'
                'Ctrl+wheel — change font<br>'
-               'F1 — this help'),
+               'F1 — this help')
+            + "<br><br>"
+            + tr(HELP_MORE_EN),
         )
 
     def on_open_config_dir(self):
@@ -3363,11 +9047,14 @@ class DevopsNotepad(QMainWindow):
                 "language": note.get("language") or "",
                 "language_locked": bool(note.get("language_locked")),
                 "color": note.get("color") or "",
+                "custom_color": bool(note.get("custom_color")),
                 "show_preview": bool(note.get("show_preview")),
                 "screenshots": list(note.get("screenshots", [])),
                 "screenshot_index": int(note.get("screenshot_index", 0)),
                 "show_image": bool(note.get("show_image")),
                 "pane": note.get("pane", "left"),
+                "encoding": note.get("encoding") or DEFAULT_TEXT_ENCODING,
+                "file_path": str(note.get("file_path") or ""),
             }
         )
         del self._closed_notes[:-CLOSED_TAB_HISTORY]
@@ -3391,12 +9078,15 @@ class DevopsNotepad(QMainWindow):
             content=data.get("content", ""),
             language=data.get("language") or "",
             color=data.get("color") or None,
+            custom_color=bool(data.get("custom_color", False)),
             show_preview=bool(data.get("show_preview")),
             screenshots=data.get("screenshots", []),
             show_image=bool(data.get("show_image")),
             pane=pane,
             language_locked=bool(data.get("language_locked")),
             screenshot_index=data.get("screenshot_index", 0),
+            encoding=data.get("encoding") or DEFAULT_TEXT_ENCODING,
+            file_path=data.get("file_path", ""),
         )
         if note is not None:
             self.active_pane = pane
@@ -3534,6 +9224,7 @@ class DevopsNotepad(QMainWindow):
         color = QColorDialog.getColor(initial, self, tr('Tab color'))
         if color.isValid():
             note["color"] = color.name()
+            note["custom_color"] = True
             self.refresh_tab_colors()
             note["dirty"] = True
             self.schedule_save()
@@ -4189,6 +9880,12 @@ class DevopsNotepad(QMainWindow):
         # Capture the state first: otherwise on_tab_changed during
         # tab moves turns the "Two buffers side by side" check back on and
         # creates an extra buffer in the right pane.
+        if not visible and self.split_diff:
+            self._set_split_diff_checked(False)
+            self.split_diff = False
+            self._unlink_diff_scroll()
+            self.clear_split_diff()
+            self.show_diff_panel(False)
         self.split_view = visible
         if not visible:
             self.merge_right_pane_into_left()
@@ -4365,10 +10062,12 @@ class DevopsNotepad(QMainWindow):
         preview = note.get("preview")
         if preview is None:
             return
-        text = note["editor"].toPlainText()
         palette = markdown_palette(self.dark)
         document = render_markdown_html(
-            text, palette, self.dark, self.opacity_value / 100.0
+            note["editor"].toPlainText(),
+            palette,
+            self.dark,
+            self.opacity_value / 100.0,
         )
         scrollbar = preview.verticalScrollBar()
         position = scrollbar.value()
@@ -4461,8 +10160,13 @@ class DevopsNotepad(QMainWindow):
 
     def on_editor_changed(self, note):
         note["dirty"] = True
+        note["editor"].clear_issue_marks()
+        colored = self.note_tab_colored(note)
+        if note.get("_tab_colored") != colored:
+            self.refresh_tab_colors()
         if self.search_panel.isVisible():
             self.schedule_search()
+        self.schedule_split_diff()
         if note is self.current_note():
             self.status_left.setText(tr('Unsaved changes…'))
             self.update_counts(note)
@@ -4471,19 +10175,27 @@ class DevopsNotepad(QMainWindow):
         if not note.get("language_locked"):
             note["detect_timer"].start()
         self.schedule_preview(note)
+        self.schedule_lint(note)
 
     def update_counts(self, note):
         text = note["editor"].toPlainText()
-        lines = text.count("\n") + 1
-        words = len(text.split())
-        self.status_right.setText(
-            trf(
-                'Lines: {lines}    Words: {words}    Characters: {chars}',
-                lines=lines,
-                words=words,
-                chars=len(text),
-            )
+        note["_word_count"] = len(text.split())
+        note["_char_count"] = len(text)
+        self.update_status_position(note)
+
+    def update_status_position(self, note):
+        editor = note["editor"]
+        cursor = editor.textCursor()
+        line = cursor.blockNumber() + 1
+        column = cursor.positionInBlock() + 1
+        position = trf('Line {line}, column {column}', line=line, column=column)
+        counts = trf(
+            'Lines: {lines}    Words: {words}    Characters: {chars}',
+            lines=editor.blockCount(),
+            words=note.get("_word_count", 0),
+            chars=note.get("_char_count", 0),
         )
+        self.status_right.setText(f"{position}    {counts}")
 
     def schedule_lang_detect(self, note):
         if note.get("language_locked"):
@@ -4545,6 +10257,1789 @@ class DevopsNotepad(QMainWindow):
         QApplication.clipboard().setText(editor.toPlainText())
         self.status_left.setText(tr('Tab text copied to the clipboard'))
 
+    # --------------------------------------------------------------- tools
+
+    def encryption_payload(self, note):
+        """Ciphertext for notes.json; None for ordinary tabs."""
+        data = note.get("encrypted_data")
+        if not data:
+            return None
+        key = note.get("_encrypted_key")
+        if not key or note.get("locked") or not HAS_CRYPTOGRAPHY:
+            return dict(data)
+        token = (
+            Fernet(key)
+            .encrypt(note["editor"].toPlainText().encode("utf-8"))
+            .decode("ascii")
+        )
+        return {"salt": data["salt"], "token": token}
+
+    def _lock_icon(self):
+        icon = QIcon.fromTheme("emblem-locked")
+        if not icon.isNull():
+            return icon
+        icon = QIcon.fromTheme("lock")
+        if not icon.isNull():
+            return icon
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#c9a227"), 2))
+        painter.drawArc(4, 1, 8, 8, 0, 180 * 16)
+        painter.drawRoundedRect(2, 7, 12, 8, 2, 2)
+        painter.end()
+        return QIcon(pixmap)
+
+    def set_tab_lock_icon(self, note, locked):
+        widget = self.pane_widget(note.get("pane", "left"))
+        index = widget.indexOf(note["splitter"])
+        if index < 0:
+            return
+        widget.setTabIcon(index, self._lock_icon() if locked else QIcon())
+
+    def apply_encrypted_state(self, note, payload):
+        """A tab loaded from disk: keep it locked until the password is entered."""
+        note["encrypted_data"] = {
+            "salt": str(payload["salt"]),
+            "token": str(payload["token"]),
+        }
+        note["_encrypted_key"] = None
+        note["locked"] = True
+        note["dirty"] = False
+        note["_saved_dict"] = None
+        editor = note["editor"]
+        editor.blockSignals(True)
+        try:
+            editor.clear()
+        finally:
+            editor.blockSignals(False)
+        editor.setReadOnly(True)
+        editor.setPlaceholderText(tr('Encrypted tab — unlock to view'))
+        self.set_tab_lock_icon(note, True)
+
+    def prompt_unlock(self, note):
+        if (
+            note is None
+            or note not in self.tabs
+            or not note.get("locked")
+            or not note.get("encrypted_data")
+            or self._prompting_lock
+        ):
+            return
+        self._prompting_lock = True
+        try:
+            password, accepted = QInputDialog.getText(
+                self,
+                tr('Unlock tab'),
+                trf('Password for «{title}»:', title=note["title"]),
+                QLineEdit.EchoMode.Password,
+            )
+        finally:
+            self._prompting_lock = False
+        if not accepted or not password:
+            return
+        self.unlock_note(note, password)
+
+    def unlock_note(self, note, password):
+        if note is None or note not in self.tabs:
+            return False
+        data = note.get("encrypted_data")
+        if not data:
+            return False
+        try:
+            text = decrypt_text(data, password)
+        except Exception:
+            QMessageBox.warning(self, tr('Unlock tab'), tr('Wrong password.'))
+            return False
+        note["_encrypted_key"] = derive_encryption_key(password, data["salt"])
+        note["locked"] = False
+        editor = note["editor"]
+        editor.blockSignals(True)
+        try:
+            editor.setPlainText(text)
+        finally:
+            editor.blockSignals(False)
+        editor.setReadOnly(False)
+        editor.setPlaceholderText("")
+        note["dirty"] = False
+        self.refresh_tab_colors()
+        self.update_counts(note)
+        self.set_tab_lock_icon(note, True)
+        self.status_left.setText(tr('Tab unlocked'))
+        return True
+
+    def on_encrypt_tab(self):
+        note = self.current_note()
+        if note is None:
+            return
+        if note.get("encrypted_data"):
+            QMessageBox.information(
+                self, tr('Encryption'), tr('This tab is already encrypted.')
+            )
+            return
+        if not HAS_CRYPTOGRAPHY:
+            QMessageBox.information(
+                self,
+                tr('Encryption'),
+                tr('Encryption is unavailable: install the cryptography package.'),
+            )
+            return
+        if not note["editor"].toPlainText().strip():
+            QMessageBox.information(self, tr('Encryption'), tr('The tab is empty.'))
+            return
+        password, accepted = QInputDialog.getText(
+            self,
+            tr('Encrypt tab'),
+            tr('Password:'),
+            QLineEdit.EchoMode.Password,
+        )
+        if not accepted or not password:
+            return
+        confirmation, accepted = QInputDialog.getText(
+            self,
+            tr('Encrypt tab'),
+            tr('Repeat password:'),
+            QLineEdit.EchoMode.Password,
+        )
+        if not accepted:
+            return
+        if confirmation != password:
+            QMessageBox.warning(
+                self, tr('Encrypt tab'), tr('The passwords do not match.')
+            )
+            return
+        try:
+            payload = encrypt_text(note["editor"].toPlainText(), password)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                tr('Encryption'),
+                trf('Encryption error: {error}', error=exc),
+            )
+            return
+        note["encrypted_data"] = payload
+        note["_encrypted_key"] = derive_encryption_key(password, payload["salt"])
+        note["locked"] = False
+        note["dirty"] = True
+        self.set_tab_lock_icon(note, True)
+        self.status_left.setText(tr('Tab encrypted'))
+        self.schedule_save()
+
+    def on_lock_tab_now(self):
+        note = self.current_note()
+        if note is None:
+            return
+        if not note.get("encrypted_data"):
+            QMessageBox.information(
+                self, tr('Encryption'), tr('This tab is not encrypted.')
+            )
+            return
+        if note.get("locked"):
+            self.status_left.setText(tr('Tab locked'))
+            return
+        note["dirty"] = True
+        self.save_state()
+        note["locked"] = True
+        note["_encrypted_key"] = None
+        editor = note["editor"]
+        editor.blockSignals(True)
+        try:
+            editor.clear()
+        finally:
+            editor.blockSignals(False)
+        editor.setReadOnly(True)
+        editor.setPlaceholderText(tr('Encrypted tab — unlock to view'))
+        note["dirty"] = False
+        self.update_counts(note)
+        self.set_tab_lock_icon(note, True)
+        self.status_left.setText(tr('Tab locked'))
+
+    def on_unlock_tab(self):
+        note = self.current_note()
+        if note is None:
+            return
+        if not note.get("encrypted_data"):
+            QMessageBox.information(
+                self, tr('Encryption'), tr('This tab is not encrypted.')
+            )
+            return
+        if not note.get("locked"):
+            self.status_left.setText(tr('Tab unlocked'))
+            return
+        self.prompt_unlock(note)
+
+    def on_remove_encryption(self):
+        note = self.current_note()
+        if note is None:
+            return
+        data = note.get("encrypted_data")
+        if not data:
+            QMessageBox.information(
+                self, tr('Encryption'), tr('This tab is not encrypted.')
+            )
+            return
+        password, accepted = QInputDialog.getText(
+            self,
+            tr('Remove encryption'),
+            tr('Password:'),
+            QLineEdit.EchoMode.Password,
+        )
+        if not accepted or not password:
+            return
+        try:
+            text = decrypt_text(data, password)
+        except Exception:
+            QMessageBox.warning(
+                self, tr('Remove encryption'), tr('Wrong password.')
+            )
+            return
+        note["encrypted_data"] = None
+        note["_encrypted_key"] = None
+        editor = note["editor"]
+        if note.get("locked"):
+            editor.blockSignals(True)
+            try:
+                editor.setPlainText(text)
+            finally:
+                editor.blockSignals(False)
+            self.update_counts(note)
+        note["locked"] = False
+        editor.setReadOnly(False)
+        editor.setPlaceholderText("")
+        note["dirty"] = True
+        self.set_tab_lock_icon(note, False)
+        self.status_left.setText(tr('Encryption removed'))
+        self.schedule_save()
+
+    def open_command_palette(self):
+        commands = collect_commands(self)
+        dialog = CommandPaletteDialog(self, commands)
+        self._command_dialog = dialog
+        dialog.exec()
+        self._command_dialog = None
+
+    def on_insert_uuid(self):
+        editor = self.current_editor()
+        if editor is None:
+            return
+        editor.textCursor().insertText(str(uuid.uuid4()))
+        editor.setFocus()
+        self.status_left.setText(tr('UUID inserted'))
+
+    def on_copy_uuid(self):
+        QApplication.clipboard().setText(str(uuid.uuid4()))
+        self.status_left.setText(tr('UUID copied to the clipboard'))
+
+    def on_insert_uuid7(self):
+        editor = self.current_editor()
+        if editor is None:
+            return
+        editor.textCursor().insertText(uuid7())
+        editor.setFocus()
+        self.status_left.setText(tr('UUID v7 inserted'))
+
+    def on_copy_uuid7(self):
+        QApplication.clipboard().setText(uuid7())
+        self.status_left.setText(tr('UUID v7 copied to the clipboard'))
+
+    def selected_or_all_text(self):
+        editor = self.current_editor()
+        if editor is None:
+            return None, None, ""
+        cursor = editor.textCursor()
+        if cursor.hasSelection():
+            text = cursor.selectedText().replace("\u2029", "\n")
+        else:
+            text = editor.toPlainText()
+        return editor, cursor, text
+
+    def apply_text_tool(self, transform, title, new_tab_for_buffer=True):
+        editor, cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        offset = _selection_line_offset(editor, text)
+        try:
+            result = transform(text)
+        except Exception as exc:
+            self.highlight_error(editor, exc, offset)
+            QMessageBox.warning(
+                self,
+                title,
+                trf('Could not process the text: {error}', error=exc),
+            )
+            return
+        editor.clear_issue_marks()
+        if cursor.hasSelection():
+            cursor.insertText(result)
+            self.status_left.setText(tr('Done'))
+        elif new_tab_for_buffer:
+            self.add_tab(title=title, content=result, language="", color=None)
+            self.status_left.setText(tr('Result opened in a new tab'))
+        else:
+            cursor = editor.textCursor()
+            cursor.select(QTextCursor.SelectionType.Document)
+            cursor.insertText(result)
+            self.status_left.setText(tr('Done'))
+        editor.setFocus()
+
+    def on_base64_encode(self):
+        self.apply_text_tool(
+            lambda text: base64.b64encode(text.encode("utf-8")).decode("ascii"),
+            "Base64",
+        )
+
+    def on_base64_decode(self):
+        def decode(text):
+            raw = base64.b64decode(text.encode("ascii"), validate=False)
+            return raw.decode("utf-8", errors="replace")
+
+        self.apply_text_tool(decode, "Base64")
+
+    def on_url_encode(self):
+        self.apply_text_tool(lambda text: quote(text, safe=""), "URL")
+
+    def on_url_decode(self):
+        self.apply_text_tool(lambda text: unquote(text), "URL")
+
+    def on_format_json(self):
+        def format_json(text):
+            return json.dumps(
+                json.loads(text), indent=2, ensure_ascii=False
+            )
+
+        self.apply_text_tool(
+            format_json, tr('Format JSON'), new_tab_for_buffer=False
+        )
+
+    def on_decode_jwt(self):
+        def decode_jwt(text):
+            parts = text.strip().split(".")
+            if len(parts) < 2:
+                raise ValueError("JWT must have at least two parts")
+
+            def decode_segment(segment):
+                padded = segment + "=" * (-len(segment) % 4)
+                return json.loads(
+                    base64.urlsafe_b64decode(
+                        padded.encode("ascii")
+                    ).decode("utf-8")
+                )
+
+            header = decode_segment(parts[0])
+            payload = decode_segment(parts[1])
+            result = (
+                "Header:\n"
+                + json.dumps(header, indent=2, ensure_ascii=False)
+                + "\n\nPayload:\n"
+                + json.dumps(payload, indent=2, ensure_ascii=False)
+            )
+            if len(parts) >= 3 and parts[2]:
+                result += "\n\nSignature:\n" + parts[2]
+            return result
+
+        self.apply_text_tool(decode_jwt, "JWT")
+
+    def on_format_yaml(self):
+        if not HAS_YAML:
+            QMessageBox.information(
+                self, tr('Format YAML'), tr('PyYAML is not installed.')
+            )
+            return
+
+        def format_yaml(text):
+            return format_yaml_text(text)
+
+        self.apply_text_tool(
+            format_yaml, tr('Format YAML'), new_tab_for_buffer=False
+        )
+
+    def on_validate_yaml(self):
+        if not HAS_YAML:
+            QMessageBox.information(
+                self, tr('Validate YAML'), tr('PyYAML is not installed.')
+            )
+            return
+        editor, cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        offset = _selection_line_offset(editor, text)
+        try:
+            validate_yaml_text(text)
+        except Exception as exc:
+            self.highlight_error(editor, exc, offset)
+            QMessageBox.warning(
+                self,
+                tr('Validate YAML'),
+                trf('Invalid YAML:\n{error}', error=exc),
+            )
+            return
+        editor.clear_issue_marks()
+        self.status_left.setText(tr('YAML is valid'))
+
+    def highlight_error(self, editor, exc, offset=0):
+        """Mark the source line of a parser error when it is known."""
+        if editor is None:
+            return
+        line = exception_line(exc)
+        if not line:
+            return
+        # Parsers report EOF errors past the last line; mark the last
+        # non-empty line instead so the highlight stays visible.
+        doc_lines = editor.toPlainText().splitlines()
+        effective = min(int(line), len(doc_lines))
+        while effective > 1 and not doc_lines[effective - 1].strip():
+            effective -= 1
+        if effective < 1:
+            return
+        message = str(exc).splitlines()[0]
+        editor.set_issue_marks([(effective + offset, "error", message)])
+
+    def show_report(self, title, text):
+        """Open a tool result in a new tab."""
+        self.add_tab(title=title, content=text, language="", color=None)
+        self.status_left.setText(tr('Result opened in a new tab'))
+
+    def report_tool(self, title, producer, value):
+        """Run a reporting helper and show its result (or an error)."""
+        editor = self.current_editor()
+        offset = _selection_line_offset(editor, value)
+        try:
+            report = producer(value)
+        except Exception as exc:
+            self.highlight_error(editor, exc, offset)
+            QMessageBox.warning(
+                self,
+                title,
+                trf('Could not process the text: {error}', error=exc),
+            )
+            return
+        issues = []
+        if editor is not None:
+            issues = [
+                (line + offset, severity, message)
+                for line, severity, message in report_issues(report)
+            ]
+            if issues:
+                editor.set_issue_marks(issues)
+            else:
+                editor.clear_issue_marks()
+        self.show_report(title, report)
+        if issues:
+            self.status_left.setText(
+                trf(
+                    '{count} issue(s) highlighted in the buffer',
+                    count=len(issues),
+                )
+            )
+
+    def prompt_value(self, title, label):
+        """Prompt for a single value, prefilled with the current selection."""
+        initial = ""
+        editor = self.current_editor()
+        if editor is not None:
+            cursor = editor.textCursor()
+            if cursor.hasSelection():
+                initial = cursor.selectedText().replace("\u2029", "\n").strip()
+        value, accepted = QInputDialog.getText(
+            self, title, label, text=initial
+        )
+        if not accepted or not value.strip():
+            return None
+        return value.strip()
+
+    def require_yaml(self, title):
+        if HAS_YAML:
+            return True
+        QMessageBox.information(
+            self, title, tr('PyYAML is not installed.')
+        )
+        return False
+
+    # ------------------------------------------------------- text tools
+
+    def run_text_tool(self, transform, title):
+        """Apply a text transform in place to the selection or whole buffer."""
+        self.apply_text_tool(transform, title, new_tab_for_buffer=False)
+
+    def on_sort_lines(self, reverse=False):
+        title = tr('Sort lines Z→A') if reverse else tr('Sort lines A→Z')
+        self.run_text_tool(
+            lambda text: sort_lines(text, reverse=reverse), title
+        )
+
+    def on_dedupe_lines(self):
+        self.run_text_tool(dedupe_lines, tr('Remove duplicate lines'))
+
+    def on_remove_empty_lines(self):
+        self.run_text_tool(remove_empty_lines, tr('Remove empty lines'))
+
+    def on_trim_trailing_spaces(self):
+        self.run_text_tool(trim_trailing_spaces, tr('Trim trailing spaces'))
+
+    def on_tabs_to_spaces(self):
+        self.run_text_tool(tabs_to_spaces, tr('Tabs to spaces'))
+
+    def on_reverse_lines(self):
+        self.run_text_tool(reverse_lines, tr('Reverse lines'))
+
+    def on_change_case(self, kind):
+        transforms = {
+            "upper": (str.upper, 'UPPERCASE'),
+            "lower": (str.lower, 'lowercase'),
+            "title": (to_title_case, 'Title Case'),
+            "sentence": (to_sentence_case, 'Sentence case'),
+            "camel": (to_camel_case, 'camelCase'),
+            "snake": (to_snake_case, 'snake_case'),
+            "kebab": (to_kebab_case, 'kebab-case'),
+        }
+        transform, title = transforms[kind]
+        self.run_text_tool(transform, tr(title))
+
+    def on_sort_unique_lines(self, reverse=False):
+        title = (
+            tr('Sort and dedupe Z→A') if reverse
+            else tr('Sort and dedupe A→Z')
+        )
+        self.run_text_tool(
+            lambda text: sort_unique_lines(text, reverse=reverse), title
+        )
+
+    def on_number_lines(self):
+        self.run_text_tool(number_lines, tr('Number lines'))
+
+    def on_shuffle_lines(self):
+        self.run_text_tool(shuffle_lines, tr('Shuffle lines'))
+
+    def on_strip_ansi(self):
+        self.run_text_tool(strip_ansi, tr('Strip ANSI colours'))
+
+    def on_collapse_blank_lines(self):
+        self.run_text_tool(
+            collapse_blank_lines, tr('Collapse blank lines')
+        )
+
+    def prompt_separator(self, title, default):
+        value, accepted = QInputDialog.getText(
+            self,
+            title,
+            tr('Separator:'),
+            text=default,
+        )
+        if not accepted:
+            return None
+        return value
+
+    def on_join_lines(self):
+        title = tr('Join lines')
+        separator = self.prompt_separator(title, ", ")
+        if separator is None:
+            return
+        self.run_text_tool(
+            lambda text: join_lines(text, separator), title
+        )
+
+    def on_split_lines(self):
+        title = tr('Split lines')
+        separator = self.prompt_separator(title, ",")
+        if separator is None or not separator:
+            return
+        self.run_text_tool(
+            lambda text: split_lines(text, separator), title
+        )
+
+    def on_quote_lines(self):
+        self.run_text_tool(quote_lines, tr('Quote lines'))
+
+    def on_hex_encode(self):
+        self.apply_text_tool(hex_encode, "Hex")
+
+    def on_hex_decode(self):
+        self.apply_text_tool(hex_decode, "Hex")
+
+    def on_yaml_to_json(self):
+        if not self.require_yaml(tr('YAML → JSON')):
+            return
+        self.apply_text_tool(yaml_to_json, tr('YAML → JSON'))
+
+    def on_json_to_yaml(self):
+        if not self.require_yaml(tr('JSON → YAML')):
+            return
+        self.apply_text_tool(json_to_yaml, tr('JSON → YAML'))
+
+    def on_csv_to_json(self):
+        self.apply_text_tool(csv_to_json, tr('CSV → JSON'))
+
+    def on_format_xml(self):
+        self.apply_text_tool(
+            format_xml_text, tr('Format XML'), new_tab_for_buffer=False
+        )
+
+    def on_escape_json_string(self):
+        self.apply_text_tool(escape_json_string, tr('Escape JSON string'))
+
+    def on_unescape_json_string(self):
+        self.apply_text_tool(
+            unescape_json_string, tr('Unescape JSON string')
+        )
+
+    def on_base64url_encode(self):
+        self.apply_text_tool(base64url_encode, tr('Base64 URL: encode'))
+
+    def on_base64url_decode(self):
+        self.apply_text_tool(base64url_decode, tr('Base64 URL: decode'))
+
+    def on_html_encode(self):
+        self.apply_text_tool(html_encode, tr('HTML: encode'))
+
+    def on_html_decode(self):
+        self.apply_text_tool(html_decode, tr('HTML: decode'))
+
+    def on_csv_to_markdown(self):
+        self.apply_text_tool(csv_to_markdown, tr('CSV → Markdown'))
+
+    def on_jsonl_to_json(self):
+        self.apply_text_tool(jsonl_to_json, tr('JSON Lines → JSON'))
+
+    def on_json_to_jsonl(self):
+        self.apply_text_tool(json_to_jsonl, tr('JSON → JSON Lines'))
+
+    def on_toml_to_json(self):
+        title = tr('TOML → JSON')
+        if not HAS_TOML:
+            QMessageBox.information(
+                self,
+                title,
+                tr('TOML support requires Python 3.11 or newer.'),
+            )
+            return
+        self.apply_text_tool(toml_to_json, title)
+
+    def on_dotenv_to_json(self):
+        self.apply_text_tool(dotenv_to_json, tr('.env → JSON'))
+
+    def on_json_to_dotenv(self):
+        self.apply_text_tool(json_to_dotenv, tr('JSON → .env'))
+
+    def on_query_to_json(self):
+        self.apply_text_tool(query_to_json, tr('Query string → JSON'))
+
+    def on_json_to_query(self):
+        self.apply_text_tool(json_to_query, tr('JSON → query string'))
+
+    def on_validate_json(self):
+        editor, cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        offset = _selection_line_offset(editor, text)
+        try:
+            validate_json_text(text)
+        except Exception as exc:
+            self.highlight_error(editor, exc, offset)
+            QMessageBox.warning(
+                self,
+                tr('Validate JSON'),
+                trf('Invalid JSON:\n{error}', error=exc),
+            )
+            return
+        editor.clear_issue_marks()
+        self.status_left.setText(tr('JSON is valid'))
+
+    def on_validate_kubernetes_name(self):
+        value = self.prompt_value(
+            tr('Validate Kubernetes name'), tr('Name:')
+        )
+        if value is None:
+            return
+        try:
+            name = validate_kubernetes_name(value)
+        except ValueError:
+            try:
+                # Many resources (Deployments, Services) also allow DNS
+                # subdomain names with dots.
+                name = validate_kubernetes_name(value, subdomain=True)
+            except ValueError as exc:
+                QMessageBox.warning(
+                    self,
+                    tr('Validate Kubernetes name'),
+                    trf('Invalid Kubernetes name:\n{error}', error=exc),
+                )
+                return
+        self.status_left.setText(
+            trf('Kubernetes name is valid: {name}', name=name)
+        )
+
+    def on_minify_json(self):
+        self.apply_text_tool(
+            minify_json_text, tr('Minify JSON'), new_tab_for_buffer=False
+        )
+
+    def on_minify_xml(self):
+        self.apply_text_tool(
+            minify_xml_text, tr('Minify XML'), new_tab_for_buffer=False
+        )
+
+    def on_kubernetes_resources(self):
+        if not self.require_yaml(tr('Kubernetes resources')):
+            return
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('Kubernetes resources'), kubernetes_resources, text
+        )
+
+    def on_kubernetes_images(self):
+        if not self.require_yaml(tr('Kubernetes images')):
+            return
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('Kubernetes images'), kubernetes_images, text
+        )
+
+    # ------------------------------------------------ CI/CD and containers
+
+    def on_dockerfile_lint(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('Dockerfile lint'), dockerfile_report, text
+        )
+
+    def on_compose_summary(self):
+        if not self.require_yaml(tr('Compose summary')):
+            return
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('Compose summary'), compose_report, text
+        )
+
+    def on_ci_summary(self):
+        if not self.require_yaml(tr('CI pipeline summary')):
+            return
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('CI pipeline summary'), ci_report, text
+        )
+
+    def _choose_ci_stack(self, title):
+        labels = [tr('Python'), tr('Node.js'), tr('Docker')]
+        label, accepted = QInputDialog.getItem(
+            self, title, tr('Stack:'), labels, 0, False
+        )
+        if not accepted:
+            return None
+        return ("python", "node", "docker")[labels.index(label)]
+
+    def on_generate_github_actions(self):
+        title = tr('Generate GitHub Actions…')
+        stack = self._choose_ci_stack(title)
+        if stack is None:
+            return
+        labels = {"python": tr('Python'), "node": tr('Node.js'),
+                  "docker": tr('Docker')}
+        self.add_tab(
+            title=trf('GitHub Actions: {stack}', stack=labels[stack]),
+            content=ci_template("github", stack),
+            language="yaml",
+        )
+        self.status_left.setText(tr('Result opened in a new tab'))
+
+    def on_generate_gitlab_ci(self):
+        title = tr('Generate GitLab CI…')
+        stack = self._choose_ci_stack(title)
+        if stack is None:
+            return
+        labels = {"python": tr('Python'), "node": tr('Node.js'),
+                  "docker": tr('Docker')}
+        self.add_tab(
+            title=trf('GitLab CI: {stack}', stack=labels[stack]),
+            content=ci_template("gitlab", stack),
+            language="yaml",
+        )
+        self.status_left.setText(tr('Result opened in a new tab'))
+
+    # ------------------------------------------------------------ logs
+
+    def on_log_summary(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(tr('Log summary'), log_report, text)
+
+    def on_filter_log_level(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        levels = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"]
+        level, accepted = QInputDialog.getItem(
+            self, tr('Filter by level…'), tr('Level:'), levels, 0, False
+        )
+        if not accepted:
+            return
+        filtered = filter_log_lines(text, level)
+        if not filtered:
+            self.status_left.setText(tr('No lines with this level'))
+            return
+        self.show_report(trf('Logs: {level}', level=level), filtered)
+
+    def on_access_log_summary(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('Access log summary'), access_log_report, text
+        )
+
+    def on_curl_to_code(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        labels = ["Python (requests)", "JavaScript (fetch)", "Go (net/http)"]
+        label, accepted = QInputDialog.getItem(
+            self,
+            tr('curl → code…'),
+            tr('Output language:'),
+            labels,
+            0,
+            False,
+        )
+        if not accepted:
+            return
+        target = ("python", "javascript", "go")[labels.index(label)]
+        try:
+            code = curl_to_code(text, target)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                tr('curl → code…'),
+                trf('Could not process the text: {error}', error=exc),
+            )
+            return
+        self.add_tab(
+            title=trf('curl → {language}', language=label),
+            content=code,
+            language=target,
+        )
+        self.status_left.setText(tr('Result opened in a new tab'))
+
+    # --------------------------------------------------------- network logs
+
+    def on_listening_ports(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('Listening ports summary'), listening_ports_report, text
+        )
+
+    def on_dns_summary(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('DNS answer summary'), dns_report, text
+        )
+
+    # ---------------------------------------------- configuration and secrets
+
+    def on_dotenv_check(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(tr('.env check'), dotenv_report, text)
+
+    def on_kubernetes_audit(self):
+        if not self.require_yaml(tr('Kubernetes manifest audit')):
+            return
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('Kubernetes manifest audit'), k8s_audit_report, text
+        )
+
+    def on_scan_secrets(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('Scan for secrets'), secret_scan_report, text
+        )
+
+    def on_mask_secrets(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        masked = mask_secrets_text(text)
+        if masked == text:
+            self.status_left.setText(tr('No obvious secrets found'))
+            return
+        self.run_text_tool(mask_secrets_text, tr('Mask secrets'))
+        self.status_left.setText(tr('Secrets masked'))
+
+    def on_config_keys_with_clipboard(self):
+        title = tr('Config keys: compare with clipboard')
+        clipboard = QApplication.clipboard()
+        other = clipboard.text() if clipboard is not None else ""
+        if not other.strip():
+            QMessageBox.information(self, title, tr('The clipboard is empty'))
+            return
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        try:
+            report = config_key_diff(text, other)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                title,
+                trf('Could not process the text: {error}', error=exc),
+            )
+            return
+        self.show_report(tr('Config key differences'), report)
+
+    def on_extract_emails(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        values = extract_emails(text)
+        if not values:
+            self.status_left.setText(tr('No e-mail addresses found'))
+            return
+        self.show_report(tr('E-mail addresses'), "\n".join(values))
+
+    # ---------------------------------------------------- network tools
+
+    def on_ip_calculator(self):
+        title = tr('IP / CIDR calculator')
+        value = self.prompt_value(title, tr('IP or CIDR:'))
+        if value is None:
+            return
+        self.report_tool(title, ip_network_report, value)
+
+    def on_extract_ips(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        values = extract_ips(text)
+        if not values:
+            self.status_left.setText(tr('No IP addresses found'))
+            return
+        self.show_report(tr('IP addresses'), "\n".join(values))
+
+    def on_extract_urls(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        values = extract_urls(text)
+        if not values:
+            self.status_left.setText(tr('No URLs found'))
+            return
+        self.show_report(tr('URLs'), "\n".join(values))
+
+    def on_parse_url(self):
+        title = tr('Parse URL')
+        value = self.prompt_value(title, tr('URL:'))
+        if value is None:
+            return
+        self.report_tool(title, parse_url_text, value)
+
+    def on_port_lookup(self):
+        title = tr('Port lookup')
+        value = self.prompt_value(
+            title, tr('Port number or service name:')
+        )
+        if value is None:
+            return
+        self.report_tool(title, port_lookup, value)
+
+    def insert_command_at_cursor(self, command):
+        """Insert a generated command on a new line at the cursor."""
+        editor = self.current_editor()
+        if editor is None:
+            return False
+        cursor = editor.textCursor()
+        before = editor.toPlainText()[:cursor.position()]
+        prefix = "\n" if before and not before.endswith("\n") else ""
+        cursor.insertText(prefix + command + "\n")
+        editor.setTextCursor(cursor)
+        editor.setFocus()
+        return True
+
+    def on_iptables_rule(self):
+        editor = self.current_editor()
+        dialog = IptablesRuleDialog(self, can_insert=editor is not None)
+        result = dialog.exec()
+        if (
+            result != QDialog.DialogCode.Accepted
+            or not dialog.insert_requested
+            or not dialog.command
+        ):
+            return
+        if self.insert_command_at_cursor(dialog.command):
+            self.status_left.setText(tr('The rule was inserted'))
+        else:
+            QApplication.clipboard().setText(dialog.command)
+            self.status_left.setText(tr('Copied to the clipboard'))
+
+    def on_split_network(self):
+        title = tr('Split network')
+        value = self.prompt_value(title, tr('CIDR network:'))
+        if value is None:
+            return
+        try:
+            network = ipaddress.ip_network(value, strict=False)
+        except ValueError as exc:
+            QMessageBox.warning(
+                self,
+                title,
+                trf('Invalid network: {error}', error=exc),
+            )
+            return
+        prefix, accepted = QInputDialog.getInt(
+            self,
+            title,
+            tr('New prefix length:'),
+            min(network.prefixlen + 1, network.max_prefixlen),
+            network.prefixlen,
+            network.max_prefixlen,
+            1,
+        )
+        if not accepted:
+            return
+        self.report_tool(
+            title,
+            lambda text: "\n".join(split_network(text, prefix)),
+            str(network),
+        )
+
+    def on_summarize_networks(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        try:
+            values = summarize_networks(text)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                tr('Summarize networks'),
+                trf('Could not process the text: {error}', error=exc),
+            )
+            return
+        self.show_report(tr('Summarized networks'), "\n".join(values))
+
+    def on_mac_format(self):
+        title = tr('MAC address formats')
+        value = self.prompt_value(title, tr('MAC address:'))
+        if value is None:
+            return
+        self.report_tool(title, mac_report, value)
+
+    def on_extract_macs(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        values = extract_macs(text)
+        if not values:
+            self.status_left.setText(tr('No MAC addresses found'))
+            return
+        self.show_report(tr('MAC addresses'), "\n".join(values))
+
+    def on_http_status(self):
+        title = tr('HTTP status code')
+        value = self.prompt_value(title, tr('Status code:'))
+        if value is None:
+            return
+        self.report_tool(title, http_status_report, value)
+
+    def on_extract_hosts(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        values = extract_hosts(text)
+        if not values:
+            self.status_left.setText(tr('No hosts found'))
+            return
+        self.show_report(tr('Hosts'), "\n".join(values))
+
+    # --------------------------------------------------- generate tools
+
+    def on_random_password(self):
+        length, accepted = QInputDialog.getInt(
+            self,
+            tr('Random password'),
+            tr('Password length:'),
+            20,
+            8,
+            128,
+            1,
+        )
+        if not accepted:
+            return
+        QApplication.clipboard().setText(random_password(length))
+        self.status_left.setText(tr('Password copied to the clipboard'))
+
+    def on_random_token(self, kind):
+        title = (
+            tr('Random hex token') if kind == "hex"
+            else tr('Random Base64 token')
+        )
+        size, accepted = QInputDialog.getInt(
+            self,
+            title,
+            tr('Number of bytes:'),
+            32,
+            1,
+            1024,
+            1,
+        )
+        if not accepted:
+            return
+        token = (
+            random_hex_token(size) if kind == "hex"
+            else random_base64_token(size)
+        )
+        QApplication.clipboard().setText(token)
+        self.status_left.setText(tr('Token copied to the clipboard'))
+
+    def on_random_port(self):
+        value = random_port()
+        QApplication.clipboard().setText(str(value))
+        self.status_left.setText(
+            trf('Port {port} copied to the clipboard', port=value)
+        )
+
+    # ------------------------------------------------------ hash tools
+
+    def on_hash(self, algorithm, label=None):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        try:
+            digest = hash_text(text, algorithm)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                tr('Hashes'),
+                trf('Could not process the text: {error}', error=exc),
+            )
+            return
+        QApplication.clipboard().setText(digest)
+        self.status_left.setText(
+            trf(
+                '{algorithm} hash copied to the clipboard',
+                algorithm=label or algorithm.upper(),
+            )
+        )
+
+    def on_ssh_fingerprints(self):
+        _editor, _cursor, text = self.selected_or_all_text()
+        key = ""
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(("ssh-", "ecdsa-", "sk-", "AAAA")):
+                key = stripped
+                break
+        if not key:
+            title = tr('SSH key fingerprint')
+            value = self.prompt_value(title, tr('OpenSSH public key:'))
+            if value is None:
+                return
+            key = value
+        self.report_tool(tr('SSH key fingerprint'), ssh_fingerprints, key)
+
+    def on_certificate_info(self):
+        title = tr('Certificate info')
+        if not HAS_CRYPTOGRAPHY:
+            QMessageBox.information(
+                self,
+                title,
+                tr('The cryptography package is not installed.'),
+            )
+            return
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        if "BEGIN CERTIFICATE" not in text:
+            path, _selected = QFileDialog.getOpenFileName(
+                self,
+                title,
+                "",
+                tr('Certificate files (*.pem *.crt *.cer);;All files (*)'),
+            )
+            if not path:
+                return
+            try:
+                text = Path(path).read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except OSError as exc:
+                QMessageBox.warning(
+                    self,
+                    title,
+                    trf('Could not read the file: {error}', error=exc),
+                )
+                return
+        self.report_tool(title, certificate_info, text)
+
+    def on_hmac(self, algorithm, label):
+        title = trf('HMAC-{algorithm}', algorithm=label)
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        key = self.prompt_value(title, tr('Secret key:'))
+        if key is None:
+            return
+        try:
+            digest = hmac_text(text, key, algorithm)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                title,
+                trf('Could not process the text: {error}', error=exc),
+            )
+            return
+        QApplication.clipboard().setText(digest)
+        self.status_left.setText(
+            trf(
+                '{algorithm} hash copied to the clipboard',
+                algorithm=label,
+            )
+        )
+
+    # ----------------------------------------------------- Linux tools
+
+    def on_chmod_calculator(self):
+        title = tr('chmod calculator')
+        value = self.prompt_value(
+            title, tr('Octal or symbolic mode:')
+        )
+        if value is None:
+            return
+        self.report_tool(title, chmod_report, value)
+
+    def on_cron_expression(self):
+        title = tr('Cron expression')
+        value = self.prompt_value(
+            title, tr('Five-field cron expression:')
+        )
+        if value is None:
+            return
+        self.report_tool(title, cron_report, value)
+
+    def on_convert_timestamp(self):
+        editor, cursor, _text = self.selected_or_all_text()
+        initial = ""
+        if editor is not None and cursor.hasSelection():
+            initial = cursor.selectedText().replace("\u2029", "\n").strip()
+        value, accepted = QInputDialog.getText(
+            self,
+            tr('Timestamp converter'),
+            tr('Unix timestamp or date:'),
+            text=initial,
+        )
+        if not accepted or not value.strip():
+            return
+        try:
+            result = convert_timestamp(value)
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                tr('Timestamp converter'),
+                trf('Could not convert the value: {error}', error=exc),
+            )
+            return
+        self.add_tab(
+            title=tr('Timestamp'), content=result, language="", color=None
+        )
+        self.status_left.setText(tr('Result opened in a new tab'))
+
+    def populate_compare_menu(self):
+        menu = getattr(self, "compare_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        current = self.current_note()
+        others = [note for note in self.tabs if note is not current]
+        if not others:
+            empty = menu.addAction(tr('No other tabs'))
+            empty.setEnabled(False)
+            return
+        for note in others:
+            action = menu.addAction(
+                trf('{title} ({language})', title=note["title"],
+                     language=note.get("language") or tr('text'))
+            )
+            action.triggered.connect(
+                lambda _checked=False, other=note: self.on_compare_with(other)
+            )
+
+    def on_compare_with(self, other):
+        current = self.current_note()
+        if current is None or other is None:
+            return
+        diff = build_diff(
+            other["editor"].toPlainText(),
+            current["editor"].toPlainText(),
+            other["title"],
+            current["title"],
+        )
+        if not diff:
+            self.status_left.setText(tr('The tabs are identical'))
+            return
+        self.add_tab(
+            title=trf('Diff: {a} ↔ {b}', a=other["title"], b=current["title"]),
+            content=diff,
+            language="",
+            color=None,
+        )
+        self.status_left.setText(tr('Diff opened in a new tab'))
+
+    def on_split_diff_toggled(self, checked):
+        """Turn the colour highlighting of differing lines on or off."""
+        if not checked:
+            self.split_diff = False
+            self.diff_timer.stop()
+            self._unlink_diff_scroll()
+            self.clear_split_diff()
+            self.show_diff_panel(False)
+            self.status_left.setText(tr('Difference highlighting turned off'))
+            return
+        if not self.split_view or not self.pane_widget("right").isVisible():
+            self._set_split_diff_checked(False)
+            self.status_left.setText(
+                tr('Turn on split view to compare two buffers')
+            )
+            return
+        self.split_diff = True
+        if self.refresh_split_diff(announce=True) is True:
+            self.show_diff_panel(True)
+
+    def _set_split_diff_checked(self, checked):
+        action = getattr(self, "compare_panes_action", None)
+        if action is None:
+            return
+        action.blockSignals(True)
+        action.setChecked(bool(checked))
+        action.blockSignals(False)
+
+    def schedule_split_diff(self):
+        if self.split_diff:
+            self.diff_timer.start()
+
+    def clear_split_diff(self):
+        for note in self.tabs:
+            note["editor"].clear_diff_selections()
+
+    def active_split_notes(self):
+        """Active tab of each pane, or (None, None) when not comparable."""
+        if not self.split_view or not self.pane_widget("right").isVisible():
+            return None, None
+        left = self.note_for_index(
+            self.pane_widget("left").currentIndex(), "left"
+        )
+        right = self.note_for_index(
+            self.pane_widget("right").currentIndex(), "right"
+        )
+        if left is None or right is None or left is right:
+            return None, None
+        return left, right
+
+    def refresh_split_diff(self, announce=False):
+        """Colour the lines that differ between the active left and right tabs.
+
+        Returns True when the comparison ran, False for a too large file and
+        None when there is nothing to compare.
+        """
+        if not self.split_diff:
+            return None
+        left, right = self.active_split_notes()
+        for note in self.tabs:
+            if note is not left and note is not right:
+                note["editor"].clear_diff_selections()
+        if left is None or right is None:
+            self._unlink_diff_scroll()
+            self._diff_rows = None
+            if self.diff_panel.isVisible():
+                self.render_diff_panel()
+            if announce:
+                self.status_left.setText(
+                    tr('Turn on split view to compare two buffers')
+                )
+            return None
+        old_lines = left["editor"].toPlainText().splitlines()
+        new_lines = right["editor"].toPlainText().splitlines()
+        if len(old_lines) > DIFF_MAX_LINES or len(new_lines) > DIFF_MAX_LINES:
+            left["editor"].clear_diff_selections()
+            right["editor"].clear_diff_selections()
+            self._unlink_diff_scroll()
+            self._diff_rows = None
+            if self.diff_panel.isVisible():
+                self.render_diff_panel()
+            if announce:
+                self.status_left.setText(
+                    tr('The file is too large for difference highlighting')
+                )
+            return False
+        result = compare_lines(old_lines, new_lines)
+        left["editor"].set_diff_marks(result["old_marks"], result["old_words"])
+        right["editor"].set_diff_marks(
+            result["new_marks"], result["new_words"]
+        )
+        self._link_diff_scroll(left, right)
+        self._update_diff_status(result["stats"])
+        self._diff_rows = result["rows"]
+        self._diff_titles = (left["title"], right["title"])
+        if self.diff_panel.isVisible():
+            self.render_diff_panel()
+        return True
+
+    def _update_diff_status(self, stats):
+        text = trf(
+            'Comparison: {modified} modified, {added} added, {removed} removed',
+            **stats,
+        )
+        if self.status_left.text() != text:
+            self.status_left.setText(text)
+
+    def _link_diff_scroll(self, left, right):
+        """Scroll both panes together while the comparison is on."""
+        if (
+            self._scroll_link is not None
+            and self._scroll_link[0] is left
+            and self._scroll_link[1] is right
+        ):
+            return
+        self._unlink_diff_scroll()
+        first = left["editor"].verticalScrollBar()
+        second = right["editor"].verticalScrollBar()
+
+        def make_handler(source, target):
+            def handler(value):
+                if self._syncing_scroll:
+                    return
+                try:
+                    maximum = source.maximum()
+                    ratio = value / maximum if maximum > 0 else 0.0
+                    self._syncing_scroll = True
+                    try:
+                        target.setValue(round(ratio * target.maximum()))
+                    finally:
+                        self._syncing_scroll = False
+                except RuntimeError:  # the widget was deleted
+                    return
+
+            return handler
+
+        to_right = make_handler(first, second)
+        to_left = make_handler(second, first)
+        first.valueChanged.connect(to_right)
+        second.valueChanged.connect(to_left)
+        self._scroll_link = (left, right, first, to_right, second, to_left)
+
+    def _unlink_diff_scroll(self):
+        link = self._scroll_link
+        self._scroll_link = None
+        if link is None:
+            return
+        _left, _right, first, to_right, second, to_left = link
+        try:
+            first.valueChanged.disconnect(to_right)
+            second.valueChanged.disconnect(to_left)
+        except (RuntimeError, TypeError):
+            pass
+
+    def build_diff_panel(self):
+        """Bottom panel with the coloured side-by-side comparison."""
+        panel = QWidget()
+        panel.setObjectName("DiffPanel")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(9, 5, 9, 6)
+        layout.setSpacing(4)
+
+        header = QHBoxLayout()
+        header.setSpacing(6)
+        self.diff_panel_title = QLabel("")
+        self.diff_panel_title.setObjectName("DiffPanelTitle")
+        header.addWidget(self.diff_panel_title, 1)
+        close = QToolButton()
+        close.setAutoRaise(True)
+        close.setText("✕")
+        close.setToolTip(tr('Close the comparison panel'))
+        close.clicked.connect(self.on_close_diff_panel)
+        header.addWidget(close)
+        layout.addLayout(header)
+
+        view = QTextBrowser()
+        view.setOpenExternalLinks(True)
+        view.setReadOnly(True)
+        self.diff_panel_view = view
+        layout.addWidget(view, 1)
+
+        palette = self.current_palette()
+        self.style_diff_panel(palette, self.opacity_value / 100.0)
+        panel.setVisible(False)
+        return panel
+
+    def style_diff_panel(self, palette, alpha):
+        """Theme colours for the bottom comparison panel."""
+        view = getattr(self, "diff_panel_view", None)
+        if view is None:
+            return
+        view.setStyleSheet(preview_stylesheet(palette, alpha))
+        title = getattr(self, "diff_panel_title", None)
+        if title is not None:
+            title.setStyleSheet(
+                f"color: {palette['muted']}; font-weight: bold;"
+            )
+        panel = getattr(self, "diff_panel", None)
+        if panel is not None and panel.isVisible():
+            self.render_diff_panel()
+
+    def render_diff_panel(self):
+        """Draw the current comparison into the bottom panel."""
+        rows = getattr(self, "_diff_rows", None)
+        if rows is None:
+            self.diff_panel_title.setText("")
+            self.diff_panel_view.setHtml("")
+            return
+        titles = self._diff_titles
+        self.diff_panel_title.setText(
+            trf('Diff: {a} ↔ {b}', a=titles[0], b=titles[1])
+        )
+        self.diff_panel_view.setHtml(
+            render_diff_html(
+                rows,
+                markdown_palette(self.dark),
+                self.dark,
+                self.opacity_value / 100.0,
+                titles,
+            )
+        )
+
+    def show_diff_panel(self, visible):
+        """Show or hide the bottom comparison panel."""
+        visible = bool(visible)
+        if visible:
+            if not self.diff_panel.isVisible():
+                self.diff_panel.show()
+                self._resize_diff_panel()
+                self.render_diff_panel()
+        elif self.diff_panel.isVisible():
+            self.diff_panel.hide()
+        self._set_side_diff_checked(visible)
+
+    def _set_side_diff_checked(self, checked):
+        action = getattr(self, "side_diff_action", None)
+        if action is None or action.isChecked() == bool(checked):
+            return
+        action.blockSignals(True)
+        action.setChecked(bool(checked))
+        action.blockSignals(False)
+
+    def on_close_diff_panel(self):
+        """Close the panel, leaving the line highlighting on."""
+        self.show_diff_panel(False)
+
+    def on_side_diff_toggled(self, checked):
+        """Open or close the comparison panel below the buffers."""
+        if not checked:
+            self.show_diff_panel(False)
+            return
+        if not self.split_view or not self.pane_widget("right").isVisible():
+            self._set_side_diff_checked(False)
+            self.status_left.setText(
+                tr('Turn on split view to compare two buffers')
+            )
+            return
+        if not self.split_diff:
+            self.compare_panes_action.setChecked(True)
+        if self.split_diff:
+            self.show_diff_panel(True)
+
+    def _resize_diff_panel(self):
+        """Give the panel about a third of the window height."""
+        sizes = self.main_splitter.sizes()
+        if len(sizes) < 3:
+            return
+        total = sum(sizes) or self.height()
+        target = self._diff_panel_height or min(max(total // 3, 180), 460)
+        target = min(target, max(140, total - 260))
+        if target <= 0:
+            return
+        sizes[0] = max(80, sizes[0] - (target - sizes[2]))
+        sizes[2] = target
+        self.main_splitter.setSizes(sizes)
+
+    def _on_main_splitter_moved(self, _pos, _index):
+        sizes = self.main_splitter.sizes()
+        if len(sizes) >= 3 and sizes[2] > 0:
+            self._diff_panel_height = sizes[2]
+
+    def on_go_to_line(self):
+        editor = self.current_editor()
+        if editor is None:
+            return
+        maximum = max(1, editor.blockCount())
+        current = editor.textCursor().blockNumber() + 1
+        line, accepted = QInputDialog.getInt(
+            self,
+            tr('Go to line…'),
+            trf('Line number (1–{max})', max=maximum),
+            current,
+            1,
+            maximum,
+        )
+        if not accepted:
+            return
+        block = editor.document().findBlockByNumber(line - 1)
+        cursor = editor.textCursor()
+        cursor.setPosition(block.position())
+        editor.setTextCursor(cursor)
+        editor.centerCursor()
+        editor.setFocus()
+
+    def on_duplicate_line(self):
+        editor = self.current_editor()
+        if editor is None:
+            return
+        cursor = editor.textCursor()
+        document = editor.document()
+        start_block = document.findBlock(cursor.selectionStart())
+        end_block = document.findBlock(cursor.selectionEnd())
+        if (
+            cursor.hasSelection()
+            and end_block != start_block
+            and end_block.position() == cursor.selectionEnd()
+        ):
+            end_block = end_block.previous()
+        lines = []
+        block = start_block
+        while block.isValid():
+            lines.append(block.text())
+            if block == end_block:
+                break
+            block = block.next()
+        text = "\n".join(lines)
+        target = editor.textCursor()
+        target.setPosition(end_block.position())
+        target.movePosition(QTextCursor.MoveOperation.EndOfBlock)
+        target.insertText("\n" + text)
+        editor.setTextCursor(target)
+        editor.setFocus()
+
+    def on_toggle_comment(self):
+        editor = self.current_editor()
+        note = self.current_note()
+        if editor is None or note is None:
+            return
+        prefix = COMMENT_PREFIXES.get(note.get("language"))
+        if not prefix:
+            self.status_left.setText(
+                tr('Comments are not supported for this language')
+            )
+            return
+        cursor = editor.textCursor()
+        document = editor.document()
+        start_block = document.findBlock(cursor.selectionStart())
+        end_block = document.findBlock(cursor.selectionEnd())
+        if (
+            cursor.hasSelection()
+            and end_block != start_block
+            and end_block.position() == cursor.selectionEnd()
+        ):
+            end_block = end_block.previous()
+        blocks = []
+        block = start_block
+        while block.isValid():
+            blocks.append(block)
+            if block == end_block:
+                break
+            block = block.next()
+        non_empty = [block for block in blocks if block.text().strip()]
+        if not non_empty:
+            return
+        commented = all(
+            block.text().lstrip().startswith(prefix) for block in non_empty
+        )
+        edit_cursor = QTextCursor(document)
+        edit_cursor.beginEditBlock()
+        for block in blocks:
+            text = block.text()
+            if not text.strip():
+                continue
+            indent = len(text) - len(text.lstrip())
+            block_cursor = QTextCursor(block)
+            if commented:
+                block_cursor.setPosition(block.position() + indent)
+                block_cursor.movePosition(
+                    QTextCursor.MoveOperation.Right,
+                    QTextCursor.MoveMode.KeepAnchor,
+                    len(prefix),
+                )
+                block_cursor.removeSelectedText()
+                if block_cursor.block().text()[indent:].startswith(" "):
+                    block_cursor.deleteChar()
+            else:
+                block_cursor.setPosition(block.position() + indent)
+                block_cursor.insertText(prefix + " ")
+        edit_cursor.endEditBlock()
+        editor.setFocus()
+
+    def on_export_tabs(self):
+        if not self.tabs:
+            self.status_left.setText(tr('No tabs to export'))
+            return
+        default_name = f"bufferly-tabs-{datetime.now():%Y%m%d-%H%M%S}.zip"
+        path, _selected = QFileDialog.getSaveFileName(
+            self,
+            tr('Export all tabs…'),
+            default_name,
+            tr('ZIP archive (*.zip)'),
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".zip"):
+            path += ".zip"
+        try:
+            used = set()
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                for note in self.tabs:
+                    base = re.sub(
+                        r"[^\w.\- ]+", "_", note["title"]
+                    ).strip(" .")
+                    base = base or "buffer"
+                    extension = save_extension_for_language(note.get("language"))
+                    name = f"{base}{extension}"
+                    counter = 2
+                    while name.lower() in used:
+                        name = f"{base} ({counter}){extension}"
+                        counter += 1
+                    used.add(name.lower())
+                    archive.writestr(name, note["editor"].toPlainText())
+            self.status_left.setText(
+                trf(
+                    'Exported {count} tabs to {path}',
+                    count=len(self.tabs),
+                    path=path,
+                )
+            )
+        except Exception as exc:
+            QMessageBox.warning(
+                self,
+                tr('Export all tabs…'),
+                trf('Export error: {error}', error=exc),
+            )
+
+
     def on_keep_above_toggled(self, checked):
         was_visible = self.isVisible()
         geometry = self.geometry()
@@ -4588,6 +12083,9 @@ class DevopsNotepad(QMainWindow):
         for note in self.tabs:
             note["detect_timer"].stop()
             note["preview_timer"].stop()
+            lint_timer = note.get("lint_timer")
+            if lint_timer is not None:
+                lint_timer.stop()
         self.save_state()
         event.accept()
 

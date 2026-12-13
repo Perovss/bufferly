@@ -50,6 +50,10 @@ mkdir -p "$DATA_DIR" "$BIN_DIR"
 
 # --- virtual environment and dependencies ----------------------------------
 if [[ "$NO_DEPS" -eq 0 ]]; then
+    if [[ -d "$VENV_DIR" && ! -x "$VENV_DIR/bin/python" ]]; then
+        echo "Recreating broken virtual environment: $VENV_DIR"
+        rm -rf "$VENV_DIR"
+    fi
     if [[ ! -x "$VENV_DIR/bin/python" ]]; then
         echo "Creating virtual environment: $VENV_DIR"
         if ! "$PYTHON" -m venv "$VENV_DIR"; then
@@ -58,7 +62,7 @@ if [[ "$NO_DEPS" -eq 0 ]]; then
         fi
     fi
     "$VENV_DIR/bin/python" -m pip install --upgrade pip >/dev/null
-    echo "Installing dependencies (PySide6, Pygments, markdown)…"
+    echo "Installing dependencies (PySide6, Pygments, markdown, cryptography, PyYAML)…"
     "$VENV_DIR/bin/pip" install -r "$SOURCE_DIR/requirements.txt"
 fi
 
@@ -66,6 +70,13 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     echo "Virtual environment not found: $VENV_DIR" >&2
     echo "Run the installation without --no-deps." >&2
     exit 1
+fi
+
+if [[ "$NO_DEPS" -eq 1 ]] && \
+    ! "$VENV_DIR/bin/python" -c "import yaml" >/dev/null 2>&1; then
+    echo "Note: PyYAML is missing from the virtual environment."
+    echo "Install the dependencies with:"
+    echo "  \"$VENV_DIR/bin/pip\" install -r \"$SOURCE_DIR/requirements.txt\""
 fi
 
 install -m 644 "$SOURCE_DIR/devops-notepad.py" "$DATA_DIR/devops-notepad.py"
@@ -77,6 +88,12 @@ install -m 644 "$SOURCE_DIR/assets/icon.png" "$DATA_DIR/assets/icon.png"
 LAUNCHER="$BIN_DIR/bufferly"
 cat > "$LAUNCHER" <<EOF
 #!/usr/bin/env bash
+if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+    echo "Bufferly's Python environment is missing or outdated." >&2
+    echo "This usually happens after a system Python upgrade." >&2
+    echo "Run the Bufferly installer again to recreate it." >&2
+    exit 1
+fi
 exec "$VENV_DIR/bin/python" "$DATA_DIR/devops-notepad.py" "\$@"
 EOF
 chmod +x "$LAUNCHER"

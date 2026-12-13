@@ -51,13 +51,22 @@ if (-not $NoDeps) {
         Write-Host "Creating virtual environment: $venvDir"
         & $pythonExe @pythonArgs -m venv $venvDir
     }
-    Write-Host "Installing dependencies (PySide6, Pygments, markdown)…"
+    Write-Host "Installing dependencies (PySide6, Pygments, markdown, cryptography, PyYAML)…"
     & $venvPython -m pip install --upgrade pip | Out-Null
     & $venvPython -m pip install -r (Join-Path $sourceDir "requirements.txt")
 }
 
 if (-not (Test-Path $venvPython)) {
     throw "Virtual environment not found: $venvDir. Run the installation without --no-deps."
+}
+
+if ($NoDeps) {
+    & $venvPython -c "import yaml" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Note: PyYAML is missing from the virtual environment."
+        Write-Host "Install the dependencies with:"
+        Write-Host "  `"$venvPython`" -m pip install -r `"$sourceDir\requirements.txt`""
+    }
 }
 
 Copy-Item -Path (Join-Path $sourceDir "devops-notepad.py") `

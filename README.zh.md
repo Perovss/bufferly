@@ -8,12 +8,15 @@
 **Linux、Windows 和 macOS**（Python 3 + PySide6/Qt）。文本会自动保存，窗口可以
 始终置顶于其他窗口之上。
 
+详细指南（英文和俄文）：[安装](docs/install.md)、[使用](docs/usage.md)、
+[工具](docs/tools.md)、[数据](docs/data.md) 和 [开发](docs/development.md)。
+
 ## 功能特性
 
 - 多个标签页，每个都有自己的**名称**、**颜色**和高亮语言。
 - 每个标签页右边缘都有一个关闭按钮；双击它可重命名。
 - 标签页名称唯一：重名会自动编号 —— `Buffer`、
-  `Buffer (2)`、`Buffer (3)`。
+  `Buffer (2)`、`Buffer (3)`。名称最多 20 个字符，包括后缀。
 - 用鼠标拖动标签页，屏幕分屏时还可拖到另一个窗格。
 - 标签页颜色就是标签页背景色；在名称上右键即可更改。
 - **根据内容自动识别语言**（YAML、JSON、Shell、Python、
@@ -22,6 +25,12 @@
   PowerShell、Nginx、Makefile、JavaScript、TypeScript、Go 和 C#。手动
   选择后会为该标签页禁用自动识别。
 - 通过 **Pygments** 实现语法高亮（在每个操作系统上代码完全一致）。
+- **缩进检查**：无效缩进以及制表符与空格混用会以红色波浪线和提示显示；
+  Python、YAML 和 Makefile 还有各自的检查。可在 **视图 → 高亮缩进错误** 中开关。
+- **扩展 DevOps 工具**：Dockerfile 检查、Compose 和 CI 摘要、GitHub Actions
+  与 GitLab CI 模板、日志和访问日志分析、curl → 代码、端口与 DNS 摘要、
+  `.env` 检查、Kubernetes 清单审计、密钥扫描与隐藏、配置键比较，以及带命令预览的
+  iptables 规则生成器。
 - 编辑器中显示行号和当前行高亮。
 - **Markdown 预览**，位于分屏窗口中：**查看** 按钮或 `Ctrl+M`；
   预览会在输入时更新，并跟随当前主题。
@@ -116,7 +125,7 @@ Bufferly 可用 PyInstaller 打包，因此目标机器上无需安装 Python。
 
 ### 下载
 
-推送 `v*` 标签（例如 `v2.2.20`）时，GitHub Actions 会构建 Linux、Windows 和 macOS
+推送 `v*` 标签（例如 `v2.3.0`）时，GitHub Actions 会构建 Linux、Windows 和 macOS
 二进制文件，也可通过 **Actions → Build binaries →
 Run workflow** 手动构建。文件会出现在运行产物中，对于标签还会出现在 GitHub
 Release 中。
@@ -339,7 +348,10 @@ pip install -r requirements.txt
 
 - **PySide6** —— 跨平台 UI（Qt 6）；
 - **Pygments** —— 语法高亮；
-- **markdown** —— Markdown 预览。
+- **markdown** —— Markdown 预览；
+- **PyYAML** —— YAML 格式化和校验、YAML ↔ JSON 转换；
+- **cryptography** —— 标签页密码加密（运行时可选：没有它应用仍可使用，
+  但加密功能会关闭）。
 
 构建二进制文件还需 **PyInstaller**；`build.sh` 和 `build.ps1`
 会自动安装它。
@@ -361,6 +373,7 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 
 - `devops-notepad.py` —— 应用程序；
 - `i18n.py` —— 界面翻译和区域设置识别；
+- [`docs/tools.md`](docs/tools.md) —— **工具**菜单所有命令的详细参考（英文）；
 - `requirements.txt` —— Python 依赖；
 - `requirements-dev.txt` —— 用于测试的 pytest 和 ruff；
 - `tests/` —— 核心逻辑的自动化测试；
@@ -371,3 +384,28 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 - `.github/workflows/build.yml` —— GitHub Actions 中的二进制构建；
 - `.github/workflows/tests.yml` —— 测试和 linter；
 - `devops-notepad.desktop` —— Linux 桌面入口。
+
+## 2.3 新增功能
+
+- **“工具”菜单**分为**文本**、**转换**、**数据**、**网络**、**生成**、**哈希**和 **Linux** 子菜单：
+  行排序、去重、编号、打乱，大小写和命名风格转换；Base64/Base64 URL/URL/hex/HTML、
+  YAML ↔ JSON、CSV → JSON/Markdown、JSON Lines ↔ JSON、TOML → JSON、`.env` ↔ JSON、
+  查询字符串 ↔ JSON、XML/JSON 格式化与压缩、校验 JSON/YAML 和 Kubernetes 名称、
+  列出 Kubernetes 资源和镜像、提取电子邮箱；IP/CIDR 计算器、提取 IP/URL/主机名、
+  解析 URL、拆分与汇总网络、MAC 地址格式、HTTP 状态码、端口查询；UUID v4/v7、
+  随机密码、hex/Base64 令牌、随机端口、MD5/SHA-1/SHA-256/SHA-512 哈希、HMAC、
+  SSH 密钥指纹和证书信息；chmod 计算器和 cron 表达式；解码 JWT、Unix 时间戳与日期互转、
+  两个标签页对比（unified diff）、带颜色和变更词高亮的分屏差异对比（`Ctrl+Alt+D`）、
+  底部的并排对比面板（`Ctrl+Alt+Shift+D`），以及将所有标签页导出为 ZIP。
+- **文本编码检测**（文件 → 编码）：自动识别 UTF-8/UTF-16、Windows-125x、
+  KOI8-R、CP866、ISO-8859-5 和常见 CJK 编码；可用其他编码重新打开文件，
+  并以所选编码保存。
+- **标签页密码加密**（工具 → 加密）：`notes.json` 中只保存密文；重启后标签页
+  保持锁定，输入密码后才能查看。使用 AES（`cryptography`）和 PBKDF2。
+- **会话快照**（文件 → 会话快照）：保存并恢复整个标签页集合，保留最近 20 份；
+  恢复前会自动保存当前会话。
+- **最近文件**、**搜索历史**和**正则模板**。
+- **命令面板**（`Ctrl+Shift+P`）、编辑器字体、强调色和紧凑模式（在“设置”中）；
+  标签栏新增 `+` 按钮。
+- 新快捷键：`Ctrl+Tab` / `Ctrl+Shift+Tab`、`Ctrl+1…9`、`Ctrl+G`、
+  `Ctrl+D`、`Ctrl+/`。

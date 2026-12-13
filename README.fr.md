@@ -9,6 +9,10 @@ de DevOps. Fonctionne sous **Linux, Windows et macOS** (Python 3 + PySide6/Qt).
 Le texte est enregistré automatiquement et la fenêtre peut rester au-dessus des
 autres fenêtres.
 
+Guides détaillés (en anglais et en russe) : [installation](docs/install.md),
+[utilisation](docs/usage.md), [outils](docs/tools.md), [données](docs/data.md)
+et [développement](docs/development.md).
+
 ## Fonctionnalités
 
 - Plusieurs onglets, chacun avec son propre **nom**, sa **couleur** et son
@@ -16,7 +20,8 @@ autres fenêtres.
 - Un bouton de fermeture au bord droit de chaque onglet ; double-cliquez dessus
   pour le renommer.
 - Noms d'onglets uniques : les doublons sont numérotés automatiquement —
-  `Buffer`, `Buffer (2)`, `Buffer (3)`.
+  `Buffer`, `Buffer (2)`, `Buffer (3)`. Le nom est limité à 20 caractères,
+  suffixe compris.
 - Déplacez les onglets à la souris, y compris vers l'autre volet lorsque l'écran
   est divisé.
 - La couleur de l'onglet sert d'arrière-plan ; modifiez-la par un clic droit sur
@@ -27,6 +32,15 @@ autres fenêtres.
   Terraform/HCL, PowerShell, Nginx, Makefile, JavaScript, TypeScript, Go et C#.
   Un choix manuel désactive la détection automatique pour cet onglet.
 - Coloration syntaxique via **Pygments** (le même code sur chaque OS).
+- **Lint d'indentation** : une indentation invalide ou un mélange de
+  tabulations et d'espaces est souligné d'une vague rouge avec une infobulle.
+  Python, YAML et Makefile ont des vérifications dédiées. Activable via
+  **Affichage → Surligner les erreurs d'indentation**.
+- **Outils DevOps étendus** : analyse de Dockerfile, résumés Compose et CI,
+  modèles GitHub Actions et GitLab CI, analyse de journaux et d'access logs,
+  curl → code, résumés des ports et du DNS, analyse de `.env`, audit de
+  manifestes Kubernetes, recherche et masquage de secrets, comparaison de
+  clés de configuration, et générateur de règles iptables avec aperçu.
 - Numéros de ligne et mise en évidence de la ligne courante dans l'éditeur.
 - **Aperçu Markdown** dans une fenêtre divisée : le bouton **Aperçu** ou
   `Ctrl+M` ; l'aperçu se met à jour pendant la saisie et suit le thème courant.
@@ -134,7 +148,7 @@ sur la machine cible.
 ### Téléchargement
 
 GitHub Actions construit des binaires Linux, Windows et macOS lorsqu'un tag `v*`
-est poussé (par exemple `v2.2.20`) ou manuellement via **Actions → Build
+est poussé (par exemple `v2.3.0`) ou manuellement via **Actions → Build
 binaries → Run workflow**. Les fichiers apparaissent dans les artefacts du
 lancement et, pour les tags, dans la GitHub Release.
 
@@ -377,7 +391,11 @@ pip install -r requirements.txt
 
 - **PySide6** — interface multiplateforme (Qt 6) ;
 - **Pygments** — coloration syntaxique ;
-- **markdown** — aperçu Markdown.
+- **markdown** — aperçu Markdown ;
+- **PyYAML** — formatage et validation YAML, conversion YAML ↔ JSON ;
+- **cryptography** — chiffrement des onglets par mot de passe (facultatif à
+  l’exécution : sans lui l’application fonctionne, mais le chiffrement est
+  désactivé).
 
 La compilation des binaires nécessite en plus **PyInstaller** ; `build.sh` et
 `build.ps1` l'installent automatiquement.
@@ -399,6 +417,8 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 
 - `devops-notepad.py` — l'application ;
 - `i18n.py` — traductions de l'interface et détection de la locale ;
+- [`docs/tools.md`](docs/tools.md) — référence détaillée de toutes les commandes du
+  menu **Outils** (en anglais) ;
 - `requirements.txt` — dépendances Python ;
 - `requirements-dev.txt` — pytest et ruff pour les tests ;
 - `tests/` — tests automatisés de la logique principale ;
@@ -409,3 +429,40 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 - `.github/workflows/build.yml` — compilation des binaires dans GitHub Actions ;
 - `.github/workflows/tests.yml` — tests et linter ;
 - `devops-notepad.desktop` — entrée de bureau Linux.
+
+## Nouveautés de la 2.3
+
+- **Menu Outils** avec les sous-menus **Texte**, **Convertir**, **Données**,
+  **Réseau**, **Générer**, **Empreintes** et **Linux** : trier, dédupliquer,
+  numéroter et mélanger les lignes, changer la casse et le style des noms ;
+  Base64/Base64 URL/URL/hex/HTML, YAML ↔ JSON, CSV → JSON et Markdown,
+  JSON Lines ↔ JSON, TOML → JSON, `.env` ↔ JSON, chaîne de requête ↔ JSON,
+  formatage et minification XML/JSON, validation JSON/YAML et des noms
+  Kubernetes, liste des ressources et images Kubernetes, extraction des
+  e-mails ; calculateur IP/CIDR, extraction des IP, URL et hôtes, analyse
+  d’URL, découpage et résumé de réseaux, formats MAC, codes de statut HTTP,
+  recherche de ports ; UUID v4/v7, mots de passe aléatoires, jetons hex et
+  Base64, port aléatoire, empreintes MD5/SHA-1/SHA-256/SHA-512, HMAC,
+  empreintes de clés SSH et informations de certificats ; calculateur chmod et
+  expressions cron ; décodage JWT, convertisseur horodatage Unix ↔ date,
+  comparaison de deux onglets (unified diff), surlignage coloré des différences
+  entre les volets divisés avec les mots modifiés (`Ctrl+Alt+D`), un panneau de
+  comparaison en bas de la fenêtre (`Ctrl+Alt+Shift+D`) et export de tous les
+  onglets en ZIP.
+- **Détection de l'encodage** (Fichier → Encodage) : reconnaît automatiquement
+  UTF-8/UTF-16, Windows-125x, KOI8-R, CP866, ISO-8859-5 et les encodages CJK ;
+  permet de rouvrir le fichier avec un autre encodage et de l'enregistrer avec
+  celui choisi.
+- **Chiffrement des onglets par mot de passe** (Outils → Chiffrement) : seul le
+  texte chiffré est stocké dans `notes.json` ; après un redémarrage, l'onglet
+  reste verrouillé jusqu'à la saisie du mot de passe. AES (`cryptography`) et
+  PBKDF2.
+- **Instantanés de session** (Fichier → Instantanés) : enregistrer et restaurer
+  l'ensemble des onglets, les 20 derniers sont conservés ; la session en cours
+  est sauvegardée automatiquement avant une restauration.
+- **Fichiers récents**, **historique de recherche** et **modèles regex**.
+- **Palette de commandes** (`Ctrl+Shift+P`), police de l'éditeur, couleur
+  d'accent et mode compact dans les **Paramètres** ; bouton `+` dans la barre
+  d'onglets.
+- Nouveaux raccourcis : `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1…9`, `Ctrl+G`,
+  `Ctrl+D`, `Ctrl+/`.

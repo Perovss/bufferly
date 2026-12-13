@@ -9,6 +9,10 @@ DevOps. Funciona en **Linux, Windows y macOS** (Python 3 + PySide6/Qt). El texto
 se guarda automáticamente y la ventana puede mantenerse por encima de las demás
 ventanas.
 
+Guías detalladas (en inglés y ruso): [instalación](docs/install.md),
+[uso](docs/usage.md), [herramientas](docs/tools.md), [datos](docs/data.md) y
+[desarrollo](docs/development.md).
+
 ## Características
 
 - Varias pestañas, cada una con su propio **nombre**, **color** y lenguaje de
@@ -16,7 +20,8 @@ ventanas.
 - Un botón de cierre en el borde derecho de cada pestaña; haz doble clic en él
   para renombrarla.
 - Nombres de pestaña únicos: los duplicados se numeran automáticamente —
-  `Buffer`, `Buffer (2)`, `Buffer (3)`.
+  `Buffer`, `Buffer (2)`, `Buffer (3)`. El nombre se limita a 20 caracteres,
+  sufijo incluido.
 - Arrastra las pestañas con el ratón, incluso a la otra zona cuando la pantalla
   está dividida.
 - El color de la pestaña es el fondo de la pestaña; cámbialo con clic derecho
@@ -28,6 +33,16 @@ ventanas.
   Una elección manual desactiva la detección automática para esa pestaña.
 - Resaltado de sintaxis mediante **Pygments** (el mismo código en cada sistema
   operativo).
+- **Lint de indentación**: la indentación no válida y la mezcla de tabulaciones
+  y espacios se subrayan con una onda roja y una ayuda emergente. Python, YAML
+  y Makefile tienen comprobaciones propias. Se activa en **Ver → Resaltar
+  errores de indentación**.
+- **Herramientas DevOps ampliadas**: revisión de Dockerfile, resúmenes de
+  Compose y CI, plantillas de GitHub Actions y GitLab CI, análisis de logs y
+  access logs, curl → código, resúmenes de puertos y DNS, revisión de `.env`,
+  auditoría de manifiestos Kubernetes, búsqueda y enmascarado de secretos,
+  comparación de claves de configuración y generador de reglas iptables con
+  vista previa.
 - Números de línea y resaltado de la línea actual en el editor.
 - **Vista previa de Markdown** en una ventana dividida: el botón **Vista previa**
   o `Ctrl+M`; la vista previa se actualiza mientras escribes y sigue el tema
@@ -133,7 +148,7 @@ la máquina de destino.
 ### Descarga
 
 GitHub Actions compila binarios para Linux, Windows y macOS cuando se sube una
-etiqueta `v*` (por ejemplo `v2.2.20`) o manualmente mediante **Actions → Build
+etiqueta `v*` (por ejemplo `v2.3.0`) o manualmente mediante **Actions → Build
 binaries → Run workflow**. Los archivos aparecen en los artefactos de la
 ejecución y, para las etiquetas, en la versión de GitHub.
 
@@ -370,7 +385,11 @@ pip install -r requirements.txt
 
 - **PySide6** — interfaz multiplataforma (Qt 6);
 - **Pygments** — resaltado de sintaxis;
-- **markdown** — vista previa de Markdown.
+- **markdown** — vista previa de Markdown;
+- **PyYAML** — formateo y validación de YAML, conversión YAML ↔ JSON;
+- **cryptography** — cifrado de pestañas con contraseña (opcional en tiempo de
+  ejecución: sin él la aplicación sigue funcionando, pero el cifrado se
+  desactiva).
 
 Compilar los binarios requiere además **PyInstaller**; `build.sh` y `build.ps1` lo
 instalan automáticamente.
@@ -392,6 +411,8 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 
 - `devops-notepad.py` — la aplicación;
 - `i18n.py` — traducciones de la interfaz y detección de idioma;
+- [`docs/tools.md`](docs/tools.md) — referencia detallada de todos los comandos del
+  menú **Herramientas** (en inglés);
 - `requirements.txt` — dependencias de Python;
 - `requirements-dev.txt` — pytest y ruff para las pruebas;
 - `tests/` — pruebas automatizadas de la lógica principal;
@@ -402,3 +423,36 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 - `.github/workflows/build.yml` — compilación de binarios en GitHub Actions;
 - `.github/workflows/tests.yml` — pruebas y linter;
 - `devops-notepad.desktop` — entrada de escritorio de Linux.
+
+## Novedades de la 2.3
+
+- **Menú Herramientas** con submenús **Texto**, **Convertir**, **Datos**,
+  **Red**, **Generar**, **Hashes** y **Linux**: ordenar y deduplicar líneas,
+  numerar y mezclar, cambiar mayúsculas/minúsculas y estilo de nombres;
+  Base64/Base64 URL/URL/hex/HTML, YAML ↔ JSON, CSV → JSON y Markdown,
+  JSON Lines ↔ JSON, TOML → JSON, `.env` ↔ JSON, cadena de consulta ↔ JSON,
+  formatear y minimizar XML/JSON, validar JSON/YAML y nombres de Kubernetes,
+  listar recursos e imágenes de Kubernetes, extraer e-mail; calculadora IP/CIDR,
+  extraer IP, URL y hosts, analizar URL, dividir y resumir redes, formatos MAC,
+  códigos de estado HTTP, buscar puertos; UUID v4/v7, contraseñas aleatorias,
+  tokens hex y Base64, puerto aleatorio, hashes MD5/SHA-1/SHA-256/SHA-512,
+  HMAC, huellas de claves SSH e información de certificados; calculadora chmod
+  y expresiones cron; decodificar JWT, conversor de marca de tiempo Unix ↔
+  fecha, comparación de dos pestañas (unified diff), resaltado de las
+  diferencias entre las pantallas divididas con colores y palabras modificadas
+  (`Ctrl+Alt+D`), un panel de comparación en la parte inferior
+  (`Ctrl+Alt+Shift+D`) y exportación de todas las pestañas a ZIP.
+- **Detección de codificación** (Archivo → Codificación): reconoce
+  automáticamente UTF-8/UTF-16, Windows-125x, KOI8-R, CP866, ISO-8859-5 y CJK;
+  permite reabrir el archivo con otra codificación y guardarlo con la elegida.
+- **Cifrado de pestañas con contraseña** (Herramientas → Cifrado): en
+  `notes.json` solo se guarda el texto cifrado; tras reiniciar la pestaña sigue
+  bloqueada hasta introducir la contraseña. Usa AES (`cryptography`) y PBKDF2.
+- **Instantáneas de sesión** (Archivo → Instantáneas): guarda y restaura el
+  conjunto de pestañas; se conservan las últimas 20. Antes de restaurar se
+  guarda automáticamente la sesión actual.
+- **Archivos recientes**, **historial de búsqueda** y **plantillas regex**.
+- **Paleta de comandos** (`Ctrl+Shift+P`), fuente del editor, color de acento y
+  modo compacto en **Ajustes**; botón `+` en la barra de pestañas.
+- Nuevos atajos: `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1…9`, `Ctrl+G`,
+  `Ctrl+D`, `Ctrl+/`.

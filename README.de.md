@@ -9,6 +9,10 @@ DevOps-Notizen. Läuft unter **Linux, Windows und macOS** (Python 3 +
 PySide6/Qt). Texte werden automatisch gespeichert und das Fenster kann über
 anderen Fenstern bleiben.
 
+Ausführliche Anleitungen (Englisch und Russisch): [Installation](docs/install.md),
+[Nutzung](docs/usage.md), [Werkzeuge](docs/tools.md), [Daten](docs/data.md) und
+[Entwicklung](docs/development.md).
+
 ## Funktionen
 
 - Mehrere Registerkarten, jede mit eigenem **Namen**, eigener **Farbe** und
@@ -16,7 +20,8 @@ anderen Fenstern bleiben.
 - Eine Schließen-Schaltfläche am rechten Rand jeder Registerkarte; ein
   Doppelklick darauf benennt sie um.
 - Eindeutige Registerkartennamen: Duplikate werden automatisch nummeriert —
-  `Buffer`, `Buffer (2)`, `Buffer (3)`.
+  `Buffer`, `Buffer (2)`, `Buffer (3)`. Der Name ist auf 20 Zeichen begrenzt,
+  einschließlich Suffix.
 - Registerkarten mit der Maus ziehen, auch in den anderen Bereich, wenn der
   Bildschirm geteilt ist.
 - Die Registerkartenfarbe ist der Hintergrund der Registerkarte; ändern lässt
@@ -28,6 +33,16 @@ anderen Fenstern bleiben.
   Eine manuelle Auswahl deaktiviert die automatische Erkennung für diese
   Registerkarte.
 - Syntaxhervorhebung über **Pygments** (derselbe Code unter jedem Betriebssystem).
+- **Einrückungs-Lint**: ungültige Einrückung und gemischte Tabs/Leerzeichen
+  werden mit einer roten Welle und einem Tooltip unterstrichen. Python, YAML
+  und Makefile haben eigene Prüfungen. Umschaltbar unter **Ansicht →
+  Einrückungsfehler hervorheben**.
+- **Erweiterte DevOps-Werkzeuge**: Dockerfile-Prüfung, Compose- und
+  CI-Übersichten, Vorlagen für GitHub Actions und GitLab CI, Log- und
+  Access-Log-Analyse, curl → Code, Port- und DNS-Übersichten, `.env`-Prüfung,
+  Kubernetes-Manifest-Audit, Suche und Maskierung von Geheimnissen,
+  Vergleich von Konfigurationsschlüsseln sowie iptables-Regelgenerator mit
+  Befehlsvorschau.
 - Zeilennummern und Hervorhebung der aktuellen Zeile im Editor.
 - **Markdown-Vorschau** in einem geteilten Fenster: die Schaltfläche **Vorschau**
   oder `Ctrl+M`; die Vorschau aktualisiert sich beim Tippen und folgt dem
@@ -133,7 +148,7 @@ Python erforderlich ist.
 ### Download
 
 GitHub Actions baut Linux-, Windows- und macOS-Binärdateien, wenn ein `v*`-Tag
-gepusht wird (zum Beispiel `v2.2.20`), oder manuell über **Actions → Build
+gepusht wird (zum Beispiel `v2.3.0`), oder manuell über **Actions → Build
 binaries → Run workflow**. Die Dateien erscheinen in den Artefakten des Laufs und
 bei Tags im GitHub Release.
 
@@ -378,7 +393,11 @@ pip install -r requirements.txt
 
 - **PySide6** — plattformübergreifende UI (Qt 6);
 - **Pygments** — Syntaxhervorhebung;
-- **markdown** — Markdown-Vorschau.
+- **markdown** — Markdown-Vorschau;
+- **PyYAML** — YAML formatieren und prüfen, YAML ↔ JSON konvertieren;
+- **cryptography** — Passwortverschlüsselung für Tabs (zur Laufzeit optional:
+  ohne das Paket funktioniert die App weiter, die Verschlüsselung ist aber
+  deaktiviert).
 
 Zum Bauen von Binärdateien wird zusätzlich **PyInstaller** benötigt; `build.sh`
 und `build.ps1` installieren es automatisch.
@@ -401,6 +420,8 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 
 - `devops-notepad.py` — die Anwendung;
 - `i18n.py` — Oberflächenübersetzungen und Spracherkennung;
+- [`docs/tools.md`](docs/tools.md) — ausführliche Referenz aller Befehle im
+  **Werkzeuge**-Menü (auf Englisch);
 - `requirements.txt` — Python-Abhängigkeiten;
 - `requirements-dev.txt` — pytest und ruff für Tests;
 - `tests/` — automatisierte Tests für die Kernlogik;
@@ -411,3 +432,37 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 - `.github/workflows/build.yml` — Binär-Build in GitHub Actions;
 - `.github/workflows/tests.yml` — Tests und Linter;
 - `devops-notepad.desktop` — Linux-Desktop-Eintrag.
+
+## Neu in 2.3
+
+- **Werkzeuge-Menü** mit den Untermenüs **Text**, **Konvertieren**, **Daten**,
+  **Netzwerk**, **Erzeugen**, **Hashes** und **Linux**: Zeilen sortieren,
+  duplizierte entfernen, nummerieren und mischen, Groß-/Kleinschreibung und
+  Namensstil ändern; Base64/Base64 URL/URL/Hex/HTML, YAML ↔ JSON, CSV → JSON
+  und Markdown, JSON Lines ↔ JSON, TOML → JSON, `.env` ↔ JSON, Query-String ↔
+  JSON, XML/JSON formatieren und minimieren, JSON/YAML und Kubernetes-Namen
+  prüfen, Kubernetes-Ressourcen und -Images auflisten, E-Mails extrahieren;
+  IP-/CIDR-Rechner, IP-Adressen, URLs und Hosts extrahieren, URL analysieren,
+  Netze aufteilen und zusammenfassen, MAC-Formate, HTTP-Statuscodes, Ports
+  nachschlagen; UUID v4/v7, zufällige Passwörter, Hex- und Base64-Token,
+  zufälliger Port, MD5/SHA-1/SHA-256/SHA-512, HMAC,
+  SSH-Schlüsselfingerabdrücke und Zertifikatsinformationen; chmod-Rechner und
+  Cron-Ausdrücke; JWT dekodieren, Unix-Zeitstempel ↔ Datum, Vergleich zweier
+  Tabs (unified diff), farbige Hervorhebung der Unterschiede zwischen den
+  geteilten Ansichten mit markierten Wörtern (`Ctrl+Alt+D`), ein
+  Vergleichspanel unten im Fenster (`Ctrl+Alt+Shift+D`) und Export aller Tabs
+  als ZIP.
+- **Kodierungserkennung** (Datei → Kodierung): erkennt automatisch UTF-8/UTF-16,
+  Windows-125x, KOI8-R, CP866, ISO-8859-5 und CJK; die Datei lässt sich mit
+  einer anderen Kodierung neu öffnen und in der gewählten speichern.
+- **Tab-Verschlüsselung mit Passwort** (Werkzeuge → Verschlüsselung): In
+  `notes.json` steht nur der Geheimtext; nach einem Neustart bleibt der Tab bis
+  zur Passworteingabe gesperrt. Verwendet AES (`cryptography`) und PBKDF2.
+- **Sitzungs-Snapshots** (Datei → Snapshots): Tabsatz speichern und
+  wiederherstellen, die letzten 20 bleiben erhalten; vor dem Wiederherstellen
+  wird die aktuelle Sitzung automatisch gesichert.
+- **Zuletzt verwendete Dateien**, **Suchverlauf** und **Regex-Vorlagen**.
+- **Befehlspalette** (`Ctrl+Shift+P`), Editor-Schriftart, Akzentfarbe und
+  Kompaktmodus in den **Einstellungen**; `+`-Button in der Tab-Leiste.
+- Neue Tastenkürzel: `Ctrl+Tab` / `Ctrl+Shift+Tab`, `Ctrl+1…9`, `Ctrl+G`,
+  `Ctrl+D`, `Ctrl+/`.
