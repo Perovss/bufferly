@@ -9,4 +9,5 @@ Icon=bufferly
 Terminal=false
 Categories=Development;Utility;TextEditor;
 StartupNotify=true
+StartupWMClass=bufferly
 Keywords=notepad;devops;yaml;json;markdown;pygments;buffer;clipboard;

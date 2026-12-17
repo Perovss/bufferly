@@ -21,7 +21,7 @@ python -m ruff check .
 
 ## Файлы проекта
 
-- `devops-notepad.py` — приложение;
+- `bufferly.py` — приложение;
 - `i18n.py` — переводы интерфейса и определение локали;
 - `docs/` — подробные руководства: установка, использование, инструменты,
   данные и разработка;
@@ -34,7 +34,7 @@ python -m ruff check .
 - `assets/` — иконки и их генератор;
 - `.github/workflows/build.yml` — сборка бинарников в GitHub Actions;
 - `.github/workflows/tests.yml` — тесты и линтер;
-- `devops-notepad.desktop` — ярлык для Linux.
+- `bufferly.desktop` — ярлык для Linux.
 
 ## Документация
 

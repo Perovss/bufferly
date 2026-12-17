@@ -77,7 +77,7 @@
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-python devops-notepad.py
+python bufferly.py
 ```
 
 **Windows（PowerShell）：**
@@ -86,7 +86,7 @@ python devops-notepad.py
 py -3 -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python devops-notepad.py
+python bufferly.py
 ```
 
 ## 安装
@@ -366,12 +366,12 @@ sudo apt install python3-venv libxcb-cursor0 libxkbcommon-x11-0 libegl1
 软件包。在 Wayland 上，如果窗口行为异常，可尝试：
 
 ```bash
-QT_QPA_PLATFORM=xcb python devops-notepad.py
+QT_QPA_PLATFORM=xcb python bufferly.py
 ```
 
 ## 项目文件
 
-- `devops-notepad.py` —— 应用程序；
+- `bufferly.py` —— 应用程序；
 - `i18n.py` —— 界面翻译和区域设置识别；
 - [`docs/tools.md`](docs/tools.md) —— **工具**菜单所有命令的详细参考（英文）；
 - `requirements.txt` —— Python 依赖；
@@ -383,7 +383,7 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 - `assets/` —— 图标及其生成器；
 - `.github/workflows/build.yml` —— GitHub Actions 中的二进制构建；
 - `.github/workflows/tests.yml` —— 测试和 linter；
-- `devops-notepad.desktop` —— Linux 桌面入口。
+- `bufferly.desktop` —— Linux 桌面入口。
 
 ## 2.3 新增功能
 

@@ -16,9 +16,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 ROOT="$(pwd)"
 
 NAME="Bufferly"
-VERSION="$(sed -n 's/^APP_VERSION = "\(.*\)"$/\1/p' devops-notepad.py | head -n 1)"
+VERSION="$(sed -n 's/^APP_VERSION = "\(.*\)"$/\1/p' bufferly.py | head -n 1)"
 if [[ -z "$VERSION" ]]; then
-    echo "Could not determine the version from devops-notepad.py" >&2
+    echo "Could not determine the version from bufferly.py" >&2
     exit 1
 fi
 
@@ -134,7 +134,7 @@ build_variant() {
     if [[ "$variant" == "onefile" ]]; then
         args+=(--onefile)
     fi
-    args+=("$ROOT/devops-notepad.py")
+    args+=("$ROOT/bufferly.py")
     echo "Building ($variant)…"
     "$PYBIN" -m PyInstaller "${args[@]}"
 }

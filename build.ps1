@@ -37,8 +37,8 @@ Set-Location -LiteralPath $PSScriptRoot
 $root = (Get-Location).Path
 
 $Name = "Bufferly"
-$versionMatch = Select-String -Path "devops-notepad.py" -Pattern '^APP_VERSION = "(.*)"'
-if (-not $versionMatch) { throw "Cannot read APP_VERSION from devops-notepad.py" }
+$versionMatch = Select-String -Path "bufferly.py" -Pattern '^APP_VERSION = "(.*)"'
+if (-not $versionMatch) { throw "Cannot read APP_VERSION from bufferly.py" }
 $Version = $versionMatch.Matches[0].Groups[1].Value
 
 $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
@@ -111,7 +111,7 @@ function Build-Variant([string]$kind) {
         "--specpath", (Join-Path "build" "spec-$kind")
     )
     if ($kind -eq "onefile") { $pyArgs += "--onefile" }
-    $pyArgs += (Join-Path $root "devops-notepad.py")
+    $pyArgs += (Join-Path $root "bufferly.py")
     Write-Host "Building ($kind)..."
     Write-Host "::notice::Building ($kind)"
     & $venvPython -m PyInstaller @pyArgs
@@ -168,7 +168,7 @@ function Build-CheckVariant([string]$kind) {
         "--specpath", (Join-Path "build" "spec-$kind")
     )
     if ($kind -eq "check-onefile") { $pyArgs += "--onefile" }
-    $pyArgs += (Join-Path $root "devops-notepad.py")
+    $pyArgs += (Join-Path $root "bufferly.py")
     Write-Host "Building ($kind)..."
     Write-Host "::notice::Building ($kind)"
     & $venvPython -m PyInstaller @pyArgs

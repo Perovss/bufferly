@@ -28,7 +28,7 @@
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-python devops-notepad.py
+python bufferly.py
 ```
 
 **Windows (PowerShell):**
@@ -37,7 +37,7 @@ python devops-notepad.py
 py -3 -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python devops-notepad.py
+python bufferly.py
 ```
 
 ## Установка
@@ -150,5 +150,5 @@ plugin "xcb"`, установите пакеты выше. На Wayland при �
 запустить так:
 
 ```bash
-QT_QPA_PLATFORM=xcb python devops-notepad.py
+QT_QPA_PLATFORM=xcb python bufferly.py
 ```

@@ -79,7 +79,7 @@ if [[ "$NO_DEPS" -eq 1 ]] && \
     echo "  \"$VENV_DIR/bin/pip\" install -r \"$SOURCE_DIR/requirements.txt\""
 fi
 
-install -m 644 "$SOURCE_DIR/devops-notepad.py" "$DATA_DIR/devops-notepad.py"
+install -m 644 "$SOURCE_DIR/bufferly.py" "$DATA_DIR/bufferly.py"
 install -m 644 "$SOURCE_DIR/i18n.py" "$DATA_DIR/i18n.py"
 mkdir -p "$DATA_DIR/assets"
 install -m 644 "$SOURCE_DIR/assets/icon.png" "$DATA_DIR/assets/icon.png"
@@ -94,7 +94,7 @@ if [[ ! -x "$VENV_DIR/bin/python" ]]; then
     echo "Run the Bufferly installer again to recreate it." >&2
     exit 1
 fi
-exec "$VENV_DIR/bin/python" "$DATA_DIR/devops-notepad.py" "\$@"
+exec "$VENV_DIR/bin/python" "$DATA_DIR/bufferly.py" "\$@"
 EOF
 chmod +x "$LAUNCHER"
 echo "Launcher: $LAUNCHER"
@@ -106,7 +106,7 @@ if [[ "$OS" == "Linux" ]]; then
     install -m 644 "$SOURCE_DIR/assets/icon.png" \
         "$ICON_DIR/bufferly.png"
     sed "s|^Exec=.*|Exec=$LAUNCHER|" \
-        "$SOURCE_DIR/devops-notepad.desktop" > "$APPS_DIR/bufferly.desktop"
+        "$SOURCE_DIR/bufferly.desktop" > "$APPS_DIR/bufferly.desktop"
     echo "Menu shortcut: $APPS_DIR/bufferly.desktop"
 
     DESKTOP_DIR="$HOME/Desktop"
@@ -119,7 +119,7 @@ if [[ "$OS" == "Linux" ]]; then
     if [[ "$AUTOSTART" -eq 1 ]]; then
         mkdir -p "$AUTOSTART_DIR"
         sed "s|^Exec=.*|Exec=$LAUNCHER|" \
-            "$SOURCE_DIR/devops-notepad.desktop" > "$AUTOSTART_DIR/bufferly.desktop"
+            "$SOURCE_DIR/bufferly.desktop" > "$AUTOSTART_DIR/bufferly.desktop"
         echo "Autostart: $AUTOSTART_DIR/bufferly.desktop"
     fi
 
@@ -175,7 +175,7 @@ if [[ "$OS" == "Darwin" ]]; then
     fi
     cat > "$APP_BUNDLE/Contents/MacOS/Bufferly" <<EOF
 #!/usr/bin/env bash
-exec "$VENV_DIR/bin/python" "$DATA_DIR/devops-notepad.py" "\$@"
+exec "$VENV_DIR/bin/python" "$DATA_DIR/bufferly.py" "\$@"
 EOF
     chmod +x "$APP_BUNDLE/Contents/MacOS/Bufferly"
     cat > "$APP_BUNDLE/Contents/Info.plist" <<'EOF'
@@ -209,7 +209,7 @@ EOF
     <key>ProgramArguments</key>
     <array>
         <string>$VENV_DIR/bin/python</string>
-        <string>$DATA_DIR/devops-notepad.py</string>
+        <string>$DATA_DIR/bufferly.py</string>
     </array>
     <key>RunAtLoad</key><true/>
 </dict>

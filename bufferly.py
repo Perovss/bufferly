@@ -12317,6 +12317,9 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName(APP_NAME)
+    # Match bufferly.desktop so Wayland/GNOME associates the window with the
+    # dock icon (otherwise the minimized window is hard to find on Ubuntu).
+    app.setDesktopFileName("bufferly")
     app.setStyle("Fusion")
 
     saved_language = saved_state_language()
@@ -12342,6 +12345,7 @@ def main():
         return
 
     window = DevopsNotepad()
+    app.setWindowIcon(window.windowIcon())
     window.show()
     if saved_language is None:
         # First launch: the language was detected from the locale, ask for confirmation.

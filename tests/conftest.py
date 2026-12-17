@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-# devops-notepad.py and i18n.py live in the project root.
+# bufferly.py and i18n.py live in the project root.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))

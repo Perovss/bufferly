@@ -69,8 +69,8 @@ if ($NoDeps) {
     }
 }
 
-Copy-Item -Path (Join-Path $sourceDir "devops-notepad.py") `
-    -Destination (Join-Path $dataDir "devops-notepad.py") -Force
+Copy-Item -Path (Join-Path $sourceDir "bufferly.py") `
+    -Destination (Join-Path $dataDir "bufferly.py") -Force
 Copy-Item -Path (Join-Path $sourceDir "i18n.py") `
     -Destination (Join-Path $dataDir "i18n.py") -Force
 $assetsDir = Join-Path $dataDir "assets"
@@ -83,7 +83,7 @@ Copy-Item -Path (Join-Path $sourceDir "assets\icon.ico") `
 # --- launcher -------------------------------------------------------------
 $launcher = Join-Path $binDir "Bufferly.bat"
 $pythonw = Join-Path $venvDir "Scripts\pythonw.exe"
-$appFile = Join-Path $dataDir "devops-notepad.py"
+$appFile = Join-Path $dataDir "bufferly.py"
 $content = "@echo off`r`n`"$pythonw`" `"$appFile`" %*`r`n"
 Set-Content -Path $launcher -Value $content -Encoding ASCII
 Write-Host "Launcher: $launcher"

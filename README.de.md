@@ -97,7 +97,7 @@ Python 3.9+ wird benötigt.
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-python devops-notepad.py
+python bufferly.py
 ```
 
 **Windows (PowerShell):**
@@ -106,7 +106,7 @@ python devops-notepad.py
 py -3 -m venv .venv
 .venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-python devops-notepad.py
+python bufferly.py
 ```
 
 ## Installation
@@ -413,12 +413,12 @@ installieren Sie die oben genannten Pakete. Wenn sich das Fenster unter Wayland
 seltsam verhält, versuchen Sie:
 
 ```bash
-QT_QPA_PLATFORM=xcb python devops-notepad.py
+QT_QPA_PLATFORM=xcb python bufferly.py
 ```
 
 ## Projektdateien
 
-- `devops-notepad.py` — die Anwendung;
+- `bufferly.py` — die Anwendung;
 - `i18n.py` — Oberflächenübersetzungen und Spracherkennung;
 - [`docs/tools.md`](docs/tools.md) — ausführliche Referenz aller Befehle im
   **Werkzeuge**-Menü (auf Englisch);
@@ -431,7 +431,7 @@ QT_QPA_PLATFORM=xcb python devops-notepad.py
 - `assets/` — Symbole und deren Generator;
 - `.github/workflows/build.yml` — Binär-Build in GitHub Actions;
 - `.github/workflows/tests.yml` — Tests und Linter;
-- `devops-notepad.desktop` — Linux-Desktop-Eintrag.
+- `bufferly.desktop` — Linux-Desktop-Eintrag.
 
 ## Neu in 2.3
 

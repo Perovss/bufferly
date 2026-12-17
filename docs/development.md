@@ -21,7 +21,7 @@ verifies that `APP_VERSION` matches the `v*` tag.
 
 ## Project files
 
-- `devops-notepad.py` — the application;
+- `bufferly.py` — the application;
 - `i18n.py` — interface translations and locale detection;
 - `docs/` — detailed guides: installation, usage, tools, data and development;
 - `requirements.txt` — Python dependencies;
@@ -33,7 +33,7 @@ verifies that `APP_VERSION` matches the `v*` tag.
 - `assets/` — icons and their generator;
 - `.github/workflows/build.yml` — binary build in GitHub Actions;
 - `.github/workflows/tests.yml` — tests and linter;
-- `devops-notepad.desktop` — Linux desktop entry.
+- `bufferly.desktop` — Linux desktop entry.
 
 ## Documentation
 

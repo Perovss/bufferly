@@ -43,7 +43,7 @@ jobs:
       - name: Self-check
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python devops-notepad.py --check
+        run: python bufferly.py --check
 
       - name: Lint
         run: python -m ruff check .

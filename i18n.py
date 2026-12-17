@@ -117,7 +117,7 @@ def trf(template, **values):
 
 # ------------------------------------------------------------------ catalogs
 
-# Keys are the English strings used in devops-notepad.py.
+# Keys are the English strings used in bufferly.py.
 
 RU = {
     'Text (*.txt);;Markdown (*.md);;YAML (*.yaml);;JSON (*.json);;All files (*)':

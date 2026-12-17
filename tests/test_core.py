@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-APP_PATH = ROOT / "devops-notepad.py"
+APP_PATH = ROOT / "bufferly.py"
 
 
 @pytest.fixture(scope="session")
