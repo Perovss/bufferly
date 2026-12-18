@@ -157,9 +157,23 @@ control codes) from logs and command output.
 
 #### Join lines…
 
-Prompts for a separator (default `, `) and joins all lines into one line. The
-separator is used exactly as typed; an empty separator joins the lines without
-any character between them.
+Prompts for a separator (default `,`) and joins all non-empty lines into one
+line — the selected lines are replaced, or the whole tab when nothing is
+selected. Whitespace around each line is trimmed and blank lines are skipped.
+Any separator can be typed in the dialog (`;`, `|`, `:`, a space, …); an empty
+separator joins the lines without any character between them.
+
+```text
+cart/ms-changeorder/changeorder-api
+cart/ms-order-client/order-client-api
+red-team/comm-notification-service
+```
+
+becomes, with the default separator:
+
+```text
+cart/ms-changeorder/changeorder-api,cart/ms-order-client/order-client-api,red-team/comm-notification-service
+```
 
 #### Split lines…
 

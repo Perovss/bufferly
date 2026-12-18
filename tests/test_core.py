@@ -1298,9 +1298,63 @@ def test_more_text_helpers(notepad):
     assert sorted(notepad.shuffle_lines("a\nb\nc").split()) == ["a", "b", "c"]
     assert notepad.strip_ansi("\x1b[31mred\x1b[0m plain") == "red plain"
     assert notepad.collapse_blank_lines("a\n\n\n\nb\n\n") == "a\n\nb\n"
+    assert notepad.join_lines("a\nb\nc") == "a,b,c"
     assert notepad.join_lines("a\nb\nc", ", ") == "a, b, c"
+    assert notepad.join_lines("  a  \n\nb\t\n", ";") == "a;b"
+    paths = (
+        "cart/ms-changeorder/changeorder-api\n"
+        "cart/ms-order-client/order-client-api\n"
+        "red-team/comm-notification-service\n"
+    )
+    assert notepad.join_lines(paths) == (
+        "cart/ms-changeorder/changeorder-api,"
+        "cart/ms-order-client/order-client-api,"
+        "red-team/comm-notification-service"
+    )
     assert notepad.split_lines("a, b ,,c", ",") == "a\nb\nc"
     assert notepad.quote_lines('a\n"b"') == '"a",\n"\\"b\\""'
+
+
+def test_join_lines_tool_replaces_selection_with_custom_separator(
+    window, notepad, monkeypatch
+):
+    from PySide6.QtGui import QTextCursor
+
+    note = window.current_note()
+    editor = note["editor"]
+    lines = (
+        "cart/ms-changeorder/changeorder-api\n"
+        "cart/ms-order-client/order-client-api\n"
+        "red-team/comm-notification-service"
+    )
+    editor.setPlainText("before\n" + lines + "\nafter\n")
+    document = editor.document()
+    start = document.findBlockByNumber(1).position()
+    end = document.findBlockByNumber(3).position() + len(
+        "red-team/comm-notification-service"
+    )
+    cursor = editor.textCursor()
+    cursor.setPosition(start)
+    cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+    editor.setTextCursor(cursor)
+
+    defaults = []
+
+    def fake_get_text(*args, **kwargs):
+        defaults.append(kwargs.get("text"))
+        return "|", True
+
+    monkeypatch.setattr(notepad.QInputDialog, "getText", fake_get_text)
+    window.on_join_lines()
+
+    assert defaults == [","]
+    assert editor.toPlainText() == (
+        "before\n"
+        "cart/ms-changeorder/changeorder-api|"
+        "cart/ms-order-client/order-client-api|"
+        "red-team/comm-notification-service\n"
+        "after\n"
+    )
 
 
 def test_more_convert_helpers(notepad):

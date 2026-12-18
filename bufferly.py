@@ -1218,9 +1218,10 @@ def collapse_blank_lines(text):
     return _join_lines(lines, text)
 
 
-def join_lines(text, separator=", "):
-    """Join all lines into one line with the given separator."""
-    return separator.join(text.splitlines())
+def join_lines(text, separator=","):
+    """Join non-empty lines into one list with the given separator."""
+    parts = [line.strip() for line in text.splitlines()]
+    return separator.join(part for part in parts if part)
 
 
 def split_lines(text, separator=","):
@@ -10832,7 +10833,7 @@ class DevopsNotepad(QMainWindow):
 
     def on_join_lines(self):
         title = tr('Join lines')
-        separator = self.prompt_separator(title, ", ")
+        separator = self.prompt_separator(title, ",")
         if separator is None:
             return
         self.run_text_tool(
