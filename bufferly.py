@@ -52,6 +52,7 @@ except ImportError:  # Python < 3.11
 
 from PySide6.QtCore import (
     QBuffer,
+    QDir,
     QEvent,
     QIODevice,
     QLibraryInfo,
@@ -95,9 +96,11 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFileSystemModel,
     QFontDialog,
     QGridLayout,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -116,6 +119,7 @@ from PySide6.QtWidgets import (
     QTextBrowser,
     QTextEdit,
     QToolButton,
+    QTreeView,
     QVBoxLayout,
     QWidget,
 )
@@ -5792,6 +5796,9 @@ class DevopsNotepad(QMainWindow):
         # Which buffers were in the right pane before it was hidden.
         self._split_hidden_ids = []
         self._split_hidden_active_id = None
+        self.explorer_visible = True
+        self.explorer_path = str(Path.cwd())
+        self._explorer_width = 260
         # Yellow highlighting of lines that differ between the split panes.
         self.split_diff = False
         self._syncing_scroll = False
@@ -5875,6 +5882,13 @@ class DevopsNotepad(QMainWindow):
         self.search_history = [
             str(term) for term in history if isinstance(term, str)
         ][:15]
+        self.explorer_visible = bool(state.get("explorer_visible", True))
+        self.explorer_path = str(state.get("explorer_path") or Path.cwd())
+        try:
+            self._explorer_width = int(state.get("explorer_width", 260))
+        except (TypeError, ValueError):
+            self._explorer_width = 260
+        self._explorer_width = self._clamp(self._explorer_width, 160, 800)
         self._title_edit_note = None
         if self.font_family:
             self.editor_font.setFamily(self.font_family)
@@ -5883,6 +5897,8 @@ class DevopsNotepad(QMainWindow):
 
         self.build_ui()
         self.apply_theme(self.theme, save=False)
+        self.set_explorer_root(self.explorer_path, save=False)
+        self.set_explorer_visible(self.explorer_visible, save=False)
 
         tabs_state = state["tabs"]
         if tabs_state and not any(
@@ -5996,6 +6012,9 @@ class DevopsNotepad(QMainWindow):
             "theme": "system",
             "language": None,
             "font_size": 12,
+            "explorer_visible": True,
+            "explorer_path": str(Path.cwd()),
+            "explorer_width": 260,
             "width": 900,
             "height": 620,
             "x": None,
@@ -6128,6 +6147,16 @@ class DevopsNotepad(QMainWindow):
                 entries.append((note, tab))
 
             geometry = self.geometry()
+            explorer_width = int(self._explorer_width or 260)
+            if (
+                self.explorer_visible
+                and hasattr(self, "content_splitter")
+                and self.content_splitter.sizes()
+            ):
+                sizes = self.content_splitter.sizes()
+                if sizes[0] > 0:
+                    explorer_width = sizes[0]
+                    self._explorer_width = explorer_width
             state = {
                 "version": 3,
                 "saved_at": datetime.now().isoformat(timespec="seconds"),
@@ -6156,6 +6185,9 @@ class DevopsNotepad(QMainWindow):
                 "font_family": self.font_family,
                 "accent_color": self.accent_color,
                 "compact": bool(self.compact),
+                "explorer_visible": bool(self.explorer_visible),
+                "explorer_path": str(self.explorer_path),
+                "explorer_width": explorer_width,
                 "recent_files": list(self.recent_files[:10]),
                 "search_history": list(self.search_history[:15]),
                 "width": geometry.width(),
@@ -6254,6 +6286,183 @@ class DevopsNotepad(QMainWindow):
         pixmap = QPixmap(64, 64)
         pixmap.fill(QColor("#1c71d8"))
         return QIcon(pixmap)
+
+    def build_explorer_panel(self):
+        panel = QWidget()
+        panel.setObjectName("ExplorerPanel")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(4)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(4)
+        title = QLabel(tr('Explorer'))
+        title.setStyleSheet("font-weight: 600;")
+        header.addWidget(title, 1)
+
+        up_button = QToolButton()
+        up_button.setText("↑")
+        up_button.setToolTip(tr('Parent folder'))
+        up_button.setAutoRaise(True)
+        up_button.clicked.connect(self.explorer_go_up)
+        header.addWidget(up_button)
+
+        workspace_button = QToolButton()
+        workspace_button.setText("⌂")
+        workspace_button.setToolTip(tr('Workspace folder'))
+        workspace_button.setAutoRaise(True)
+        workspace_button.clicked.connect(self.explorer_go_workspace)
+        header.addWidget(workspace_button)
+
+        choose_button = QToolButton()
+        choose_button.setText("…")
+        choose_button.setToolTip(tr('Choose folder'))
+        choose_button.setAutoRaise(True)
+        choose_button.clicked.connect(self.on_choose_explorer_folder)
+        header.addWidget(choose_button)
+
+        close_button = QToolButton()
+        close_button.setText("✕")
+        close_button.setToolTip(tr('Hide explorer'))
+        close_button.setAutoRaise(True)
+        close_button.clicked.connect(lambda: self.set_explorer_visible(False))
+        header.addWidget(close_button)
+        layout.addLayout(header)
+
+        self.explorer_path_edit = QLineEdit()
+        self.explorer_path_edit.setPlaceholderText(tr('Folder path'))
+        self.explorer_path_edit.returnPressed.connect(self.on_explorer_path_edited)
+        layout.addWidget(self.explorer_path_edit)
+
+        self.explorer_model = QFileSystemModel(self)
+        self.explorer_model.setRootPath(QDir.rootPath())
+
+        self.explorer_view = QTreeView()
+        self.explorer_view.setModel(self.explorer_model)
+        self.explorer_view.setHeaderHidden(True)
+        self.explorer_view.setAnimated(False)
+        self.explorer_view.setIndentation(16)
+        self.explorer_view.setUniformRowHeights(True)
+        self.explorer_view.doubleClicked.connect(self.on_explorer_activated)
+        self.explorer_view.setContextMenuPolicy(
+            Qt.ContextMenuPolicy.CustomContextMenu
+        )
+        self.explorer_view.customContextMenuRequested.connect(
+            self.on_explorer_context_menu
+        )
+        for column in range(1, 4):
+            self.explorer_view.hideColumn(column)
+        header_view = self.explorer_view.header()
+        header_view.setStretchLastSection(True)
+        header_view.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.explorer_view, 1)
+
+        self.explorer_panel = panel
+        self.set_explorer_root(self.explorer_path, save=False)
+        return panel
+
+    def set_explorer_root(self, path, save=True):
+        candidate = Path(os.path.expanduser(str(path or ""))).resolve()
+        if not candidate.exists():
+            candidate = Path.cwd()
+        if candidate.is_file():
+            candidate = candidate.parent
+        root = str(candidate)
+        self.explorer_path = root
+        if hasattr(self, "explorer_path_edit"):
+            self.explorer_path_edit.setText(root)
+        if hasattr(self, "explorer_model"):
+            index = self.explorer_model.setRootPath(root)
+            self.explorer_view.setRootIndex(index)
+        if save:
+            self.schedule_save()
+
+    def on_explorer_path_edited(self):
+        self.set_explorer_root(self.explorer_path_edit.text(), save=True)
+
+    def explorer_go_up(self):
+        parent = Path(self.explorer_path).parent
+        self.set_explorer_root(str(parent), save=True)
+
+    def explorer_go_workspace(self):
+        self.set_explorer_root(str(Path.cwd()), save=True)
+
+    def on_choose_explorer_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            tr('Choose folder'),
+            self.explorer_path,
+        )
+        if folder:
+            self.set_explorer_root(folder, save=True)
+
+    def on_explorer_activated(self, index):
+        if not index.isValid():
+            return
+        path = Path(self.explorer_model.filePath(index))
+        if path.is_dir():
+            self.set_explorer_root(str(path), save=True)
+            return
+        if path.is_file():
+            self.open_path_in_new_tab(path)
+
+    def on_explorer_context_menu(self, pos):
+        index = self.explorer_view.indexAt(pos)
+        menu = QMenu(self)
+        if index.isValid():
+            path = Path(self.explorer_model.filePath(index))
+            if path.is_file():
+                open_action = menu.addAction(tr('Open'))
+                open_action.triggered.connect(
+                    lambda _=False, p=path: self.open_path_in_new_tab(p)
+                )
+            if path.is_dir():
+                open_folder_action = menu.addAction(tr('Open folder here'))
+                open_folder_action.triggered.connect(
+                    lambda _=False, p=path: self.set_explorer_root(str(p), save=True)
+                )
+                menu.addSeparator()
+            copy_path_action = menu.addAction(tr('Copy path'))
+            copy_path_action.triggered.connect(
+                lambda _=False, p=path: QApplication.clipboard().setText(str(p))
+            )
+            menu.addSeparator()
+        refresh_action = menu.addAction(tr('Refresh'))
+        refresh_action.triggered.connect(self.refresh_explorer)
+        menu.exec(self.explorer_view.viewport().mapToGlobal(pos))
+
+    def refresh_explorer(self):
+        root = self.explorer_path
+        self.explorer_model.setRootPath("")
+        self.set_explorer_root(root, save=False)
+
+    def set_explorer_visible(self, visible, save=True):
+        self.explorer_visible = bool(visible)
+        if hasattr(self, "explorer_panel"):
+            self.explorer_panel.setVisible(self.explorer_visible)
+        if hasattr(self, "explorer_action"):
+            self.explorer_action.blockSignals(True)
+            self.explorer_action.setChecked(self.explorer_visible)
+            self.explorer_action.blockSignals(False)
+        if not self.explorer_visible and hasattr(self, "content_splitter"):
+            sizes = self.content_splitter.sizes()
+            if sizes and sizes[0] > 0:
+                self._explorer_width = sizes[0]
+        elif self.explorer_visible and hasattr(self, "content_splitter"):
+            sizes = self.content_splitter.sizes()
+            if len(sizes) >= 2 and sizes[0] == 0:
+                width = max(180, int(self._explorer_width or 260))
+                total = sum(sizes) or (width + 700)
+                self.content_splitter.setSizes([width, max(200, total - width)])
+        if save:
+            self.schedule_save()
+
+    def toggle_explorer_from_action(self, checked):
+        self.set_explorer_visible(bool(checked), save=True)
+
+    def toggle_explorer(self):
+        self.set_explorer_visible(not self.explorer_visible, save=True)
 
     def build_ui(self):
         central = QWidget()
@@ -6392,7 +6601,16 @@ class DevopsNotepad(QMainWindow):
         self.main_splitter.setStretchFactor(1, 0)
         self.main_splitter.setStretchFactor(2, 0)
         self.main_splitter.splitterMoved.connect(self._on_main_splitter_moved)
-        outer.addWidget(self.main_splitter, 1)
+
+        self.explorer_panel = self.build_explorer_panel()
+        self.content_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.content_splitter.setChildrenCollapsible(True)
+        self.content_splitter.addWidget(self.explorer_panel)
+        self.content_splitter.addWidget(self.main_splitter)
+        self.content_splitter.setStretchFactor(0, 0)
+        self.content_splitter.setStretchFactor(1, 1)
+        self.content_splitter.setSizes([self._explorer_width, 900])
+        outer.addWidget(self.content_splitter, 1)
 
         # --- status ---------------------------------------------------------
         self.status_left = QLabel(tr('Done'))
@@ -7434,6 +7652,15 @@ class DevopsNotepad(QMainWindow):
             self.addAction(jump_action)
 
         view_menu = menu_bar.addMenu(tr('View'))
+        self.explorer_action = QAction(tr('File explorer'), self)
+        self.explorer_action.setCheckable(True)
+        self.explorer_action.setChecked(self.explorer_visible)
+        self.explorer_action.setShortcut(QKeySequence("Ctrl+Shift+E"))
+        self.explorer_action.setToolTip(
+            tr('Show or hide the file explorer (Ctrl+Shift+E)')
+        )
+        self.explorer_action.toggled.connect(self.toggle_explorer_from_action)
+        view_menu.addAction(self.explorer_action)
         view_menu.addAction(self.preview_action)
         self.wrap_action = QAction(tr('Word wrap'), self)
         self.wrap_action.setCheckable(True)

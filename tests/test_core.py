@@ -1357,6 +1357,32 @@ def test_join_lines_tool_replaces_selection_with_custom_separator(
     )
 
 
+
+def test_file_explorer_toggle_and_open(window, notepad, tmp_path):
+    sample = tmp_path / "note.txt"
+    sample.write_text("hello", encoding="utf-8")
+
+    assert window.explorer_visible is True
+    assert window.explorer_panel.isVisible()
+    assert window.explorer_action.isChecked()
+
+    window.set_explorer_visible(False, save=False)
+    assert window.explorer_visible is False
+    assert not window.explorer_panel.isVisible()
+    assert not window.explorer_action.isChecked()
+
+    window.set_explorer_visible(True, save=False)
+    window.set_explorer_root(str(tmp_path), save=False)
+    assert window.explorer_path == str(tmp_path)
+    assert window.explorer_path_edit.text() == str(tmp_path)
+
+    index = window.explorer_model.index(str(sample))
+    window.on_explorer_activated(index)
+    opened = window.current_note()
+    assert opened is not None
+    assert opened.get("file_path") == str(sample)
+
+
 def test_more_convert_helpers(notepad):
     encoded = notepad.base64url_encode("hello?")
     assert encoded == "aGVsbG8_"

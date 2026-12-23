@@ -25,6 +25,8 @@ automatically, and the window can stay on top of other windows.
 - **Markdown preview** with quick formatting and synchronized scrolling.
 - **Screenshots and split screen**: image + text, editor + preview, or two
   independent buffers side by side with diff highlighting.
+- **File explorer** on the left: browse folders and open documents with a
+  double click; the panel can be collapsed (`Ctrl+Shift+E`).
 - **Files and encodings**: open, save and drag files; automatic detection of
   UTF-8/UTF-16, Windows-125x, KOI8-R, CP866, ISO-8859-5 and CJK encodings.
 - **DevOps tools** in the **Tools** menu: text cleanup, Base64/URL/hex/HTML,
