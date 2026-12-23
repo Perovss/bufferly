@@ -1383,6 +1383,39 @@ def test_file_explorer_toggle_and_open(window, notepad, tmp_path):
     assert opened.get("file_path") == str(sample)
 
 
+def test_backup_creates_and_prunes(window, notepad, tmp_path, monkeypatch):
+    import os
+
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir()
+    data_file = config_dir / "notes.json"
+    backup_dir = config_dir / "backups"
+    monkeypatch.setattr(notepad, "CONFIG_DIR", config_dir)
+    monkeypatch.setattr(notepad, "DATA_FILE", data_file)
+
+    window.backup_enabled = True
+    window.backup_retention_days = 30
+    window._last_backup_signature = None
+    window.save_state()
+
+    path = window.create_backup(force=True)
+    assert path is not None
+    assert path.exists()
+    assert path.parent == backup_dir
+    assert path.read_bytes() == data_file.read_bytes()
+
+    # unchanged content is not duplicated by auto-backup
+    assert window.create_backup(force=False) is None
+
+    # old backups are pruned by retention
+    old = backup_dir / "notes-20000101-000000.json"
+    old.write_text("old", encoding="utf-8")
+    os.utime(old, (1, 1))
+    window.prune_backups()
+    assert not old.exists()
+    assert path.exists()
+
+
 def test_more_convert_helpers(notepad):
     encoded = notepad.base64url_encode("hello?")
     assert encoded == "aGVsbG8_"

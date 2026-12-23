@@ -5841,6 +5841,12 @@ class DevopsNotepad(QMainWindow):
         self.search_timer.setInterval(120)
         self.search_timer.timeout.connect(self.run_search)
 
+        self.backup_timer = QTimer(self)
+        self.backup_timer.setSingleShot(False)
+        self.backup_timer.timeout.connect(self.create_auto_backup)
+        self._last_backup_signature = None
+        self._last_backup_time = 0.0
+
         # Debounced recomputation of the split-pane diff highlighting.
         self.diff_timer = QTimer(self)
         self.diff_timer.setSingleShot(True)
@@ -5889,6 +5895,17 @@ class DevopsNotepad(QMainWindow):
         except (TypeError, ValueError):
             self._explorer_width = 260
         self._explorer_width = self._clamp(self._explorer_width, 160, 800)
+        self.backup_enabled = bool(state.get("backup_enabled", True))
+        try:
+            self.backup_interval_min = int(state.get("backup_interval_min", 10))
+        except (TypeError, ValueError):
+            self.backup_interval_min = 10
+        self.backup_interval_min = self._clamp(self.backup_interval_min, 1, 1440)
+        try:
+            self.backup_retention_days = int(state.get("backup_retention_days", 30))
+        except (TypeError, ValueError):
+            self.backup_retention_days = 30
+        self.backup_retention_days = self._clamp(self.backup_retention_days, 1, 3650)
         self._title_edit_note = None
         if self.font_family:
             self.editor_font.setFamily(self.font_family)
@@ -5899,6 +5916,8 @@ class DevopsNotepad(QMainWindow):
         self.apply_theme(self.theme, save=False)
         self.set_explorer_root(self.explorer_path, save=False)
         self.set_explorer_visible(self.explorer_visible, save=False)
+        self.apply_backup_settings(save=False)
+        QTimer.singleShot(5000, self.create_auto_backup)
 
         tabs_state = state["tabs"]
         if tabs_state and not any(
@@ -6015,6 +6034,9 @@ class DevopsNotepad(QMainWindow):
             "explorer_visible": True,
             "explorer_path": str(Path.cwd()),
             "explorer_width": 260,
+            "backup_enabled": True,
+            "backup_interval_min": 10,
+            "backup_retention_days": 30,
             "width": 900,
             "height": 620,
             "x": None,
@@ -6081,6 +6103,159 @@ class DevopsNotepad(QMainWindow):
         self._load_warning = None
         self.status_left.setText(tr('The notes file was corrupted — a backup has been created'))
         QMessageBox.warning(self, tr('Corrupted notes file'), message)
+
+    def backups_dir(self):
+        return CONFIG_DIR / "backups"
+
+    def apply_backup_settings(self, save=True):
+        self.backup_timer.stop()
+        if self.backup_enabled:
+            self.backup_timer.setInterval(
+                max(1, int(self.backup_interval_min)) * 60 * 1000
+            )
+            self.backup_timer.start()
+        if save:
+            self.schedule_save()
+
+    def create_auto_backup(self):
+        if not self.backup_enabled:
+            return
+        self.create_backup(force=False)
+
+    def backup_now(self):
+        path = self.create_backup(force=True)
+        if path is not None:
+            self.status_left.setText(
+                trf('Backup saved: {name}', name=path.name)
+            )
+
+    def create_backup(self, force=False):
+        """Copy notes.json to the backups folder.
+
+        Skips when the content signature has not changed since the last
+        automatic backup, unless force is True.
+        """
+        try:
+            if force:
+                self.save_state()
+            if not DATA_FILE.exists():
+                if force:
+                    return None
+                self.save_state()
+            if not DATA_FILE.exists():
+                return None
+            payload = DATA_FILE.read_bytes()
+            signature = hashlib.sha256(payload).hexdigest()
+            if not force and signature == self._last_backup_signature:
+                return None
+            backup_dir = self.backups_dir()
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            target = backup_dir / f"notes-{stamp}.json"
+            counter = 2
+            while target.exists():
+                target = backup_dir / f"notes-{stamp}-{counter}.json"
+                counter += 1
+            tmp_path = target.with_suffix(".tmp")
+            tmp_path.write_bytes(payload)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, target)
+            self._last_backup_signature = signature
+            self._last_backup_time = time.time()
+            self.prune_backups()
+            return target
+        except Exception as exc:
+            print(trf('Backup error: {error}', error=exc), file=sys.stderr)
+            if force:
+                QMessageBox.warning(
+                    self,
+                    tr('Backup'),
+                    trf('Could not create backup: {error}', error=exc),
+                )
+            return None
+
+    def prune_backups(self):
+        try:
+            backup_dir = self.backups_dir()
+            if not backup_dir.exists():
+                return
+            retention_days = max(1, int(self.backup_retention_days))
+            cutoff = time.time() - retention_days * 24 * 60 * 60
+            backups = sorted(backup_dir.glob("notes-*.json"))
+            for path in backups:
+                try:
+                    if path.stat().st_mtime < cutoff:
+                        path.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def open_backups_folder(self):
+        backup_dir = self.backups_dir()
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(backup_dir)))
+
+    def on_backup_settings(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr('Backup settings'))
+        layout = QVBoxLayout(dialog)
+
+        enabled = QCheckBox(tr('Create automatic backups'))
+        enabled.setChecked(self.backup_enabled)
+        layout.addWidget(enabled)
+
+        form = QGridLayout()
+        interval = QSpinBox()
+        interval.setRange(1, 1440)
+        interval.setValue(int(self.backup_interval_min))
+        interval.setSuffix(" " + tr('min'))
+        form.addWidget(QLabel(tr('Backup interval:')), 0, 0)
+        form.addWidget(interval, 0, 1)
+
+        retention = QSpinBox()
+        retention.setRange(1, 3650)
+        retention.setValue(int(self.backup_retention_days))
+        retention.setSuffix(" " + tr('days'))
+        form.addWidget(QLabel(tr('Keep backups for:')), 1, 0)
+        form.addWidget(retention, 1, 1)
+        layout.addLayout(form)
+
+        path_label = QLabel(
+            trf('Folder: {path}', path=str(self.backups_dir()))
+        )
+        path_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        path_label.setWordWrap(True)
+        layout.addWidget(path_label)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        open_button = buttons.addButton(
+            tr('Open folder'), QDialogButtonBox.ButtonRole.ActionRole
+        )
+        backup_button = buttons.addButton(
+            tr('Back up now'), QDialogButtonBox.ButtonRole.ActionRole
+        )
+        open_button.clicked.connect(self.open_backups_folder)
+        backup_button.clicked.connect(self.backup_now)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.backup_enabled = enabled.isChecked()
+        self.backup_interval_min = int(interval.value())
+        self.backup_retention_days = int(retention.value())
+        self.apply_backup_settings(save=True)
+        self.prune_backups()
 
     def save_state(self):
         """Atomic write; the file, which may contain tokens, is owner-only."""
@@ -6188,6 +6363,9 @@ class DevopsNotepad(QMainWindow):
                 "explorer_visible": bool(self.explorer_visible),
                 "explorer_path": str(self.explorer_path),
                 "explorer_width": explorer_width,
+                "backup_enabled": bool(self.backup_enabled),
+                "backup_interval_min": int(self.backup_interval_min),
+                "backup_retention_days": int(self.backup_retention_days),
                 "recent_files": list(self.recent_files[:10]),
                 "search_history": list(self.search_history[:15]),
                 "width": geometry.width(),
@@ -7770,6 +7948,17 @@ class DevopsNotepad(QMainWindow):
         settings_menu.addAction(self.wrap_action)
         settings_menu.addAction(self.keep_action)
         settings_menu.addSeparator()
+        backups_menu = settings_menu.addMenu(tr('Backups'))
+        backup_now_action = QAction(tr('Back up now'), self)
+        backup_now_action.triggered.connect(self.backup_now)
+        backups_menu.addAction(backup_now_action)
+        backup_settings_action = QAction(tr('Backup settings…'), self)
+        backup_settings_action.triggered.connect(self.on_backup_settings)
+        backups_menu.addAction(backup_settings_action)
+        backups_menu.addSeparator()
+        open_backups_action = QAction(tr('Open backups folder'), self)
+        open_backups_action.triggered.connect(self.open_backups_folder)
+        backups_menu.addAction(open_backups_action)
         config_action = QAction(tr('Open config folder'), self)
         config_action.triggered.connect(self.on_open_config_dir)
         settings_menu.addAction(config_action)
