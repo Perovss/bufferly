@@ -19,9 +19,14 @@ automatically, and the window can stay on top of other windows.
   wrong indentation are underlined with an explanation. Check reports (for
   example Dockerfile lint, `.env` check, secret scan, Kubernetes audit and
   Compose warnings) also highlight the problem lines in place — hover
-  shows the explanation; the text itself is not changed.
+  shows the explanation; the text itself is not changed. `F8` / `Shift+F8`
+  jump between highlighted problems, frequently used tools can be pinned
+  to **Tools → Favorites**, and tool runs can be repeated (`Ctrl+Shift+R`) or
+  recorded as macros.
 - **Search and replace** across all tabs with regex, case and whole-word
-  options, a match list and search history.
+  options, a match list and search history. An interactive **regex assistant**
+  (`Ctrl+Shift+G`) offers live match highlighting, capture groups, token
+  explanations, templates and replacement previews.
 - **Markdown preview** with quick formatting and synchronized scrolling.
 - **Screenshots and split screen**: image + text, editor + preview, or two
   independent buffers side by side with diff highlighting.
@@ -32,16 +37,21 @@ automatically, and the window can stay on top of other windows.
 - **DevOps tools** in the **Tools** menu: text cleanup, Base64/URL/hex/HTML,
   YAML/JSON/TOML/CSV/.env conversions, JSON/YAML/XML formatting and validation,
   Kubernetes helpers, Dockerfile lint, Compose/CI summaries, secret scanning,
-  network and log analysis, UUID/token/password generation, hashes and HMAC,
-  SSH fingerprints, certificate details, chmod and cron helpers, JWT decoding,
-  timestamps, tab diff and a ZIP export.
+  network and log analysis, JSON path/flatten/TypeScript/Go/Schema generation
+  and JSON diff, HTTP response and access log parsing, User-Agent and crontab
+  explanations, `/etc/hosts` and systemd unit checks, `authorized_keys` and
+  PEM expiry audits, high-entropy scans, UUID/token/password generation, hashes
+  and HMAC, SSH fingerprints, certificate details, chmod and cron helpers,
+  JWT decoding, timestamps, tab diff and a ZIP export.
 - **iptables rule builder** with a live preview, IPv4/IPv6, NAT, conntrack,
   comments and optional `sudo`; it only generates the command.
 - **Password encryption** for individual tabs (Fernet + PBKDF2); only a salt
   and ciphertext are stored in `notes.json`.
-- **Snapshots**, recent files and crash recovery for `notes.json`.
-- **Interface**: light/dark/system themes, background opacity, always on top,
-  compact mode, editor font, accent color, command palette and six languages
+- **Snapshots**, automatic backups, recent files and crash recovery for
+  `notes.json`.
+- **Interface**: light/dark/system themes with four color schemes (Slate, Nord,
+  Aurora, Sand), background opacity, always on top, compact mode, editor font,
+  accent color, command palette and six languages
   (English, Russian, Spanish, German, French, Simplified Chinese).
 
 ## Quick start

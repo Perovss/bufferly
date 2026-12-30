@@ -1195,6 +1195,90 @@ def test_random_password_and_uuid7(notepad):
     assert generated.version == 7
     assert generated.variant == uuid.RFC_4122
 
+    only_digits = notepad.random_password(16, letters=False, digits=True, symbols=False)
+    assert len(only_digits) == 16
+    assert only_digits.isdigit()
+
+    only_letters = notepad.random_password(12, letters=True, digits=False, symbols=False)
+    assert len(only_letters) == 12
+    assert only_letters.isalpha() and only_letters.isascii()
+
+    only_symbols = notepad.random_password(10, letters=False, digits=False, symbols=True)
+    assert len(only_symbols) == 10
+    assert all(char in notepad.PASSWORD_SYMBOLS for char in only_symbols)
+
+    with pytest.raises(ValueError):
+        notepad.random_password(10, letters=False, digits=False, symbols=False)
+
+
+def test_random_password_inserts_into_active_tab(window, notepad, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QPlainTextEdit
+
+    note = window.current_note()
+    editor = note["editor"]
+    editor.setPlainText("ab")
+    cursor = editor.textCursor()
+    cursor.setPosition(1)
+    editor.setTextCursor(cursor)
+
+    def accept_dialog(dialog):
+        # Simulate a user choosing digits and symbols only, length 12.
+        for widget in dialog.findChildren(QPlainTextEdit):
+            if widget.isReadOnly():
+                widget.setPlainText("7#9!2$4%6^")
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(notepad.QDialog, "exec", accept_dialog)
+    window.on_random_password()
+    assert editor.toPlainText() == "a7#9!2$4%6^b"
+    assert notepad.QApplication.clipboard().text() == "7#9!2$4%6^"
+
+    monkeypatch.setattr(
+        notepad.QDialog, "exec", lambda dialog: QDialog.DialogCode.Rejected
+    )
+    window.on_random_password()
+    assert editor.toPlainText() == "a7#9!2$4%6^b"
+
+
+def test_password_options_and_passphrase(notepad):
+    with pytest.raises(ValueError):
+        notepad.random_password(
+            10, digits=True, letters=False, symbols=False,
+            exclude="0123456789",
+        )
+
+    safe = notepad.random_password(40, ambiguous=True, exclude="!@#")
+    assert not any(char in "0O1lI|`'\"" for char in safe)
+    assert not any(char in "!@#" for char in safe)
+    assert any(char.isdigit() for char in safe)
+
+    assert notepad.password_entropy_bits(20, 94) > 0
+    assert notepad.password_strength(30) == 'Weak'
+    assert notepad.password_strength(120) == 'Very strong'
+
+    words = ("alpha", "bravo", "charlie", "delta")
+    phrase = notepad.random_passphrase(
+        words=3, separator=":", capitalize=True, digits=True, wordlist=words
+    )
+    assert len(phrase.split(":")) == 3
+    assert all(part[:1].isupper() for part in phrase.split(":"))
+    assert sum(part[-1:].isdigit() for part in phrase.split(":")) == 1
+
+
+def test_random_token_respects_insert_option(window, notepad, monkeypatch):
+    editor = window.current_note()["editor"]
+    editor.setPlainText("x")
+    cursor = editor.textCursor()
+    cursor.setPosition(1)
+    editor.setTextCursor(cursor)
+    monkeypatch.setattr(
+        window, "prompt_generated_number", lambda *args, **kwargs: (16, True)
+    )
+    window.on_random_token("hex")
+    token = notepad.QApplication.clipboard().text()
+    assert len(token) == 32
+    assert editor.toPlainText() == "x" + token
+
 
 def test_ssh_fingerprints(notepad):
     raw = b"hello"
@@ -2145,3 +2229,293 @@ def test_iptables_menu_action_exists(window):
 
     texts = {action.text() for action in window.findChildren(QAction)}
     assert "iptables rule…" in texts
+
+
+def test_navigate_highlighted_issues(window):
+    editor = window.current_note()["editor"]
+    editor.setPlainText("line 1\nline 2\nline 3")
+    editor.set_issue_marks([
+        (1, "error", "first problem"),
+        (3, "warning", "second problem"),
+    ])
+
+    window.on_next_issue(1)
+    assert editor.textCursor().blockNumber() == 0
+    window.on_next_issue(1)
+    assert editor.textCursor().blockNumber() == 2
+    window.on_next_issue(1)
+    assert editor.textCursor().blockNumber() == 0
+    window.on_next_issue(-1)
+    assert editor.textCursor().blockNumber() == 2
+
+    editor.clear_issue_marks()
+    window.on_next_issue(1)
+    assert "No highlighted issues" in window.status_left.text()
+
+
+def test_favorites_menu_and_persistence(window, notepad):
+    assert window._tool_actions
+    key = next(iter(window._tool_actions))
+    window.favorite_tools = [key]
+    window.populate_favorites_menu()
+    pinned = [
+        action for action in window.favorites_menu.actions()
+        if action.objectName() == key
+    ]
+    assert len(pinned) == 1
+
+    window.save_state()
+    import json
+    saved = json.loads(notepad.DATA_FILE.read_text(encoding="utf-8"))
+    assert saved["favorite_tools"] == [key]
+
+    window.favorite_tools = []
+    window.populate_favorites_menu()
+    assert any(not action.isEnabled() for action in window.favorites_menu.actions())
+
+
+def test_new_converters(notepad):
+    records = '[{"name": "a,b", "count": 2}, {"name": "c", "count": 3}]'
+    assert notepad.json_to_csv(records).splitlines() == [
+        'name,count', '"a,b",2', 'c,3',
+    ]
+    assert notepad.json_to_csv(records, delimiter=";").splitlines()[0] == (
+        'name;count'
+    )
+
+    assert notepad.csv_to_sql(
+        "name,notes\nO'Brien,hello\nAlice,\n", table="users"
+    ) == (
+        'INSERT INTO users ("name", "notes") VALUES\n'
+        "  ('O''Brien', 'hello'),\n"
+        "  ('Alice', NULL);\n"
+    )
+    with pytest.raises(ValueError):
+        notepad.csv_to_sql("a,b\n1,2\n", table="bad table")
+
+    assert notepad.yaml_to_dotenv("HOST: db\nPORT: '5432'\n") == (
+        "HOST=db\nPORT=5432\n"
+    )
+    assert notepad.dotenv_to_yaml("HOST=db\nPORT=5432\n") == (
+        "HOST: db\nPORT: '5432'\n"
+    )
+
+    assert notepad.sort_lines_by_field(
+        "b,2\na,1\nc,3\n", field=1, reverse=True
+    ) == "c,3\nb,2\na,1\n"
+    assert notepad.wrap_lines("abcdefghij", width=24).startswith("abcd")
+
+
+def test_extract_paths_and_image_refs(notepad):
+    text = (
+        "opened /var/log/nginx/access.log:1 and ./config/app.yaml "
+        "at https://example.com/docs/guide\n"
+        "pulled nginx:1.25 and registry.example.com:5000/team/app:v2"
+        "@sha256:" + "a" * 64
+    )
+    paths = notepad.extract_paths(text)
+    assert "/var/log/nginx/access.log" in paths
+    assert "./config/app.yaml" in paths
+    assert not any("example.com/docs" in item for item in paths)
+
+    images = notepad.extract_image_refs(text)
+    assert "nginx:1.25" in images
+    assert "registry.example.com:5000/team/app:v2@sha256:" + "a" * 64 in images
+    assert not any("https" in item for item in images)
+
+
+def test_ci_lint_and_k8s_secret_helpers(notepad):
+    ci = (
+        "stages:\n  - build\n"
+        "build:\n  image: python:latest\n"
+        "  stage: review\n"
+        '  variables:\n    API_TOKEN: "supersecretvalue"\n'
+        "  script:\n    - echo ok\n"
+    )
+    report = notepad.lint_ci_yaml(ci)
+    assert "Line 4: [warning] image uses the mutable" in report
+    assert "Line 5: [warning] stage 'review' is not declared" in report
+    assert "Line 7: [error] hardcoded secret value" in report
+    assert notepad.report_issues(report)
+
+    env = "USER=alice\nTOKEN=abc123\n"
+    manifest = notepad.dotenv_to_k8s_secret(env, name="my-secret")
+    assert "kind: Secret" in manifest
+    assert "name: my-secret" in manifest
+    assert notepad.k8s_secret_to_dotenv(manifest) == env
+
+    names = notepad.validate_k8s_names_report(
+        "metadata:\n  name: Bad_Name\n  namespace: prod\n"
+    )
+    assert "[error] invalid name 'Bad_Name'" in names
+    assert "[info] valid name 'prod'" in names
+
+
+def test_mask_logs(notepad):
+    text = (
+        "client 192.168.1.10 user@example.com "
+        "Authorization: Bearer " + "x" * 32 + " password=hunter2\n"
+    )
+    masked = notepad.mask_logs(text)
+    assert "192.168.1.10" not in masked
+    assert "user@example.com" not in masked
+    assert "hunter2" not in masked
+    assert "<IP>" in masked and "<EMAIL>" in masked and "<BEARER>" in masked
+
+
+def test_json_structure_helpers(notepad):
+    sample = (
+        '{"items":[{"id":1,"name":"a","extra":null},'
+        '{"id":2,"name":"b"}],"ok":true}'
+    )
+    assert json.loads(notepad.json_path_extract(sample, "$.items[*].name")) == [
+        "a", "b"
+    ]
+    flat = notepad.flatten_json(sample)
+    assert json.loads(flat)["items.0.name"] == "a"
+    assert json.loads(notepad.unflatten_json(flat)) == json.loads(sample)
+
+    ts = notepad.json_to_typescript(sample, "Response")
+    assert "export interface Response" in ts
+    assert "id: number;" in ts
+    assert "extra?: null;" in ts
+    go = notepad.json_to_go_struct(sample, "Response")
+    assert "type Response struct" in go
+    assert '`json:"name"`' in go
+    schema = json.loads(notepad.json_to_schema(sample, "Response"))
+    assert schema["title"] == "Response"
+    assert "items" in schema["properties"]
+
+    diff = notepad.json_deep_diff(
+        sample, '{"items":[{"id":1,"name":"z"}],"ok":true}'
+    )
+    assert "- items.1.name" in diff
+    assert "~ items.0.name" in diff
+
+
+def test_http_log_and_linux_helpers(notepad):
+    response = (
+        "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\n\r\n"
+        '{"ok":true}'
+    )
+    parsed = notepad.parse_http_response(response)
+    assert "Status: 201 Created" in parsed
+    assert '"Content-Type": "application/json"' in parsed
+    assert '{"ok":true}' in parsed
+
+    log = (
+        '127.0.0.1 - - [10/Oct/2026:13:55:36 +0000] "GET /api HTTP/1.1" '
+        '200 2326 "https://x" "Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0"'
+    )
+    csv_text = notepad.access_log_to_csv(log)
+    assert "ip,time,method,path,protocol,status,bytes,referer,user_agent" in csv_text
+    assert "127.0.0.1" in csv_text and "GET,/api,HTTP/1.1,200,2326" in csv_text
+    ua = json.loads(notepad.parse_user_agent(log))
+    assert ua[0]["browser"] == "Chrome" and ua[0]["os"] == "Linux"
+    assert ua[0]["count"] == 1
+
+    hosts = notepad.check_hosts_file(
+        "127.0.0.1 localhost\n127.0.0.2 localhost\nnot-an-ip bad\n"
+    )
+    assert "invalid IP address" in hosts
+    assert "already maps to 127.0.0.1" in hosts
+
+    assert notepad.shell_quote("hello world\n") == "'hello world'\n"
+    assert notepad.shell_unquote("echo 'hello world'\n") == "echo\nhello world\n"
+    unit = notepad.lint_systemd_unit(
+        "[Service]\nExecStart=/bin/true\nRestart=bogus\nUser=root\n"
+    )
+    assert "invalid Restart value" in unit
+    assert "runs as root" in unit
+    assert notepad.substitute_env("host=${HOST} port=$PORT", "HOST=db") == (
+        "host=db port=$PORT", ["PORT"]
+    )
+    cron = notepad.explain_crontab("*/5 * * * * /bin/true\n")
+    assert "Line 1: [info]" in cron
+
+
+def test_security_helpers(notepad):
+    blob = base64.b64encode(b"test-key-bytes").decode("ascii")
+    key_line = f'ssh-ed25519 {blob} user@host\n'
+    assert "SHA256:" in notepad.audit_authorized_keys(key_line + key_line)
+    assert "duplicate key" in notepad.audit_authorized_keys(key_line + key_line)
+    assert "[error] invalid base64 key blob" in notepad.audit_authorized_keys(
+        'command="/bin/true" ssh-ed25519 !!!\n'
+    )
+    assert notepad.shannon_entropy("aaaaaaaaaaaaaaaaaaaa") == 0
+    report = notepad.high_entropy_scan(
+        "token=A75bQ9!zK2#mP4vR8nW6xY3cT7hF1jL9\n"
+    )
+    assert "high-entropy string" in report
+    assert "A75bQ9" not in report
+
+
+def test_explain_regex_and_matches(notepad):
+    tokens = notepad.explain_regex(r"^(?P<level>ERROR|WARN):\s+(\d+)$")
+    meanings = [meaning for _token, meaning in tokens]
+    assert "start of line" in meanings
+    assert "named capturing group" in meanings
+    assert "alternation (or)" in meanings
+    assert "whitespace" in meanings
+    assert "digit (0-9)" in meanings
+    assert "end of line" in meanings
+    matches, error = notepad.regex_match_report(
+        r"(?P<level>ERROR|WARN):\s+(\d+)", 0, "ERROR: 42\nok\nWARN: 7\n"
+    )
+    assert error is None and len(matches) == 2
+    assert matches[0]["named"] == {"level": "ERROR"}
+    assert matches[0]["groups"] == ["ERROR", "42"]
+    _bad, error = notepad.regex_match_report("[unclosed", 0, "x")
+    assert error
+
+
+def test_repeat_macros_reports_and_schemes(window):
+    editor = window.current_note()["editor"]
+    editor.setPlainText("b\na\nc\n")
+    sort_key = next(
+        key for key, action in window._tool_actions.items()
+        if action.text() == "Sort lines A→Z"
+    )
+    window._record_tool_run(sort_key)
+    assert window.last_tool == sort_key
+    assert sort_key in window.tool_history
+    window.on_repeat_last_tool()
+    assert editor.toPlainText() == "a\nb\nc\n"
+
+    window.show_report("Result", "line one\nline two\n")
+    assert window._last_report_text == "line one\nline two\n"
+    window.populate_last_report_menu()
+    assert window.last_report_menu.actions()[0].isEnabled()
+
+    window._recording_macro = "demo"
+    window._recording_steps = []
+    window.on_toggle_macro_recording()  # stop with no steps
+    assert "demo" not in window.macros
+    window._recording_macro = "demo"
+    window._recording_steps = [sort_key]
+    window.on_toggle_macro_recording()  # save
+    assert window.macros["demo"] == [sort_key]
+    window.tabs_widget.setCurrentIndex(0)
+    editor.setPlainText("z\ny\n")
+    window.on_run_macro("demo")
+    assert editor.toPlainText() == "y\nz\n"
+
+    window.apply_theme("light")
+    window.apply_color_scheme("aurora")
+    assert window.color_scheme == "aurora"
+    assert window.scheme_actions["aurora"].isChecked()
+    assert window.current_palette()["accent"] == "#7c4de0"
+    window.apply_theme("dark")
+    assert window.dark is True
+    window.save_state()
+    assert notepad_modern_saved_scheme() == "aurora"
+
+
+def notepad_modern_saved_scheme():
+    import json
+    import sys
+
+    module = sys.modules["devops_notepad"]
+    return json.loads((module.CONFIG_DIR / "notes.json").read_text())[
+        "color_scheme"
+    ]

@@ -9,6 +9,9 @@ where data is stored see [data.md](data.md).
 
 - [How input and output work](#how-input-and-output-work)
 - [Inline problem highlighting](#inline-problem-highlighting)
+- [Favorites](#favorites)
+- [Repeat, reports and macros](#repeat-reports-and-macros)
+- [Regex assistant](#regex-assistant)
 - [Dependencies](#dependencies)
 - [Text](#text)
 - [Convert](#convert)
@@ -71,6 +74,68 @@ parser errors in other text transformations are marked the same way. When a tool
 lines are offset to their position in the full buffer. Secret lines are
 marked without printing the secret itself; the tooltip only repeats the
 masked report entry.
+
+Press **F8** (**Next highlighted issue**) or **Shift+F8** (**Previous highlighted
+issue**) to jump between all marked problems in the active tab. The status bar
+shows the line number of the current issue, or reports that there are none.
+
+## Favorites
+
+**Tools → Favorites** holds a custom shortlist of tools. Choose **Pin tools…**
+to tick the commands you use most often; the selection is saved in the
+application state and shown at the top of the Tools menu. All commands are
+also searchable from the command palette (**Ctrl+Shift+P**).
+
+Favorites reference tools by stable menu IDs (`tools/<index>`), so a pinned
+command keeps pointing to the same action even if the app is restarted. Adding
+or rearranging menu items can shift these IDs, in which case it is worth
+reviewing the pinned list once.
+
+## Repeat, reports and macros
+
+- **Tools → Repeat last tool** (`Ctrl+Shift+R`) runs the last tool command
+  again with the same arguments remembered from its dialog. This is convenient
+  after switching tabs or applying a different tool in between. If no tool has
+  been run yet, the status bar says so.
+- **Tools → Last report** holds **Copy last report** and **Insert last report
+  into active tab**, so the text of the most recent tool report can be reused
+  without opening an old result tab. Both commands are disabled until a report
+  has been produced.
+- **Tools → Macros → Record macro…** starts recording tool commands under a
+  name (up to 40 characters). Every tool action triggered while recording is
+  appended to the macro; **Tools → Macros → Stop recording** saves it (or
+  cancels if no tools were run). Choosing a macro from **Tools → Macros**
+  replays its steps in order. **Manage macros…** deletes a saved macro.
+  Macros and the last tool are stored in `notes.json` alongside your tabs.
+- Dialogs with parameters remember the last values you entered, so repeating
+  a tool or running a macro keeps the same separator, type name, environment
+  variables and similar options.
+
+## Regex assistant
+
+**Tools → Regex assistant…** (`Ctrl+Shift+G`) opens an interactive tester for
+Python regular expressions. It is prefilled with the current search pattern
+when the **Regex** flag is on in the search panel, and its test text starts
+with the active tab's contents (or the last report if there is no editor).
+
+- **Pattern** and flags `i` (ignore case), `m` (multiline), `s` (dot matches
+  newline) and `x` (verbose) update the results live; invalid patterns show
+  the Python parser error.
+- Matches are highlighted directly in the test text, listed with their spans
+  (up to 500 matches), and selecting a match shows its numbered and named
+  capturing groups in the **Groups** table.
+- **Explanation** breaks the pattern into tokens with plain-language meanings
+  (escapes, character classes, groups, lookarounds, quantifiers and
+  backreferences).
+- **Templates** provides ready-made patterns for e-mail, IPv4, URL, UUID,
+  ISO date, ISO timestamp, number, Semver, JWT, hex colour, log level, MAC
+  address and quoted strings; clicking a template replaces the pattern.
+- **Replace with** shows a live replacement preview using Python `re.sub`
+  syntax (`\1`, `\g<name>`, …).
+- **Load active tab** refreshes the test text from the current editor.
+  **Use in search** enables the Regex flag in the search panel, copies the
+  pattern there and closes the dialog; **Copy pattern** copies it to the
+  clipboard.
 
 ## Dependencies
 
@@ -192,6 +257,18 @@ multi-line string literals.
 "third"
 ```
 
+#### Sort lines by field…
+
+Prompts for a single-character delimiter (default `,`), a 0-based field index
+(negative indices count from the end) and whether to sort descending. Lines are
+sorted by the chosen field, case-insensitively, in place.
+
+#### Wrap lines…
+
+Prompts for a column width (20–500, default 80) and hard-wraps long lines in
+the buffer or selection, preserving leading indentation. Existing short lines
+and blank lines are left untouched.
+
 #### UPPERCASE / lowercase / Title Case / Sentence case
 
 - **UPPERCASE** converts every character with `str.upper()`.
@@ -308,6 +385,23 @@ Repeated keys become arrays, blank values are kept and URL encoding is decoded.
 keys, `null` becomes an empty value, booleans become `true` / `false` and
 nested objects or arrays are encoded as compact JSON.
 
+#### JSON → CSV
+
+Prompts for a single-character delimiter (default `,`) and converts a JSON
+array of objects (or one object) into CSV with a header row. Nested values are
+serialised as compact JSON; `null` becomes an empty cell.
+
+#### CSV → SQL…
+
+Prompts for a table name (default `rows`, must be a valid SQL identifier) and a
+delimiter, then emits `INSERT INTO <table> (...) VALUES` statements. Empty
+cells become `NULL` and single quotes are escaped by doubling.
+
+#### YAML → .env / .env → YAML
+
+Converts between a flat YAML mapping and `KEY=VALUE` lines. Nested YAML values
+are serialised as compact JSON strings.
+
 ## Data
 
 #### Format JSON
@@ -374,6 +468,76 @@ Finds unique e-mail addresses in the selection or whole tab, in order of
 appearance, and opens the list in a new tab. If nothing is found, the status bar
 reports it and no tab is opened.
 
+#### Extract file paths / Extract container images
+
+**Extract file paths** finds unique POSIX and Windows-style file paths in the
+buffer (ignoring URL paths) and opens the list in a new tab.
+
+**Extract container images** finds unique container image references,
+including registry host, port, tag and `@sha256:` digest, and opens the list in
+a new tab.
+
+#### Validate Kubernetes names
+
+Checks every `name:` and `namespace:` field in the buffer against RFC 1123
+(lowercase letters, digits and `-`, at most 63 characters, starting and ending
+with a letter or digit). Opens a per-line report and highlights invalid names
+in the source buffer.
+
+#### JSON path extract…
+
+Prompts for a JSON path (default `$`) and extracts the matching values as
+formatted JSON. The supported syntax is `$.key`, nested keys, array indices
+such as `$.items[0]`, and wildcards `*` for all keys or array elements, which
+can be combined (for example `$.items[*].name`). Results of a wildcard are
+returned as a JSON array. If nothing matches, a warning is shown.
+
+#### JSON flatten… / JSON unflatten…
+
+**JSON flatten…** turns a nested JSON object or array into a single flat object
+whose keys are dot-separated paths, such as `{"items.0.name": "a"}`; empty
+objects and arrays are kept as values. **JSON unflatten…** rebuilds the nested
+structure from such a flat object, creating arrays for numeric path segments
+and objects for named ones. Both prompt for the separator (`.` by default) and
+work **in place** on the selection or whole tab.
+
+#### JSON → TypeScript…
+
+Prompts for a type name (default `Root`) and generates a TypeScript `export
+interface` from a JSON example. Object keys found anywhere in arrays of
+objects are merged; keys missing from some objects become optional (`?`),
+values seen as `null` add `| null`, and deeply nested objects are rendered
+inline up to four levels.
+
+#### JSON → Go struct…
+
+Prompts for a type name (default `Root`) and generates a Go `type ... struct`
+with `json:"..."` tags. Whole-number values become `int64` and fractional
+values `float64`; optional keys get pointer types and `,omitempty`. Nested
+objects become inline `struct { ... }` fields up to four levels.
+
+#### JSON → JSON Schema…
+
+Prompts for an optional schema title and infers a JSON Schema (draft 2020-12)
+from a JSON example: `type` (including unions for mixed values), `properties`,
+`required` for keys present in every object, and `items` for arrays.
+
+#### JSON diff with clipboard
+
+Compares the selection or whole tab (JSON) with the clipboard (JSON) after
+flattening both documents key by key. The report lists added (`+`), removed
+(`-`) and changed (`~`) paths with compact values. The clipboard must not be
+empty; invalid JSON on either side produces an error.
+
+#### Check /etc/hosts
+
+Checks `/etc/hosts`-style lines and reports invalid IP addresses, lines with
+no host names, duplicate names on one line, duplicate entries for the same
+name and conflicting mappings where a host points to two different IPs. The
+first occurrence of each host is used as the reference. Inline problem
+highlighting marks reported lines in the source buffer, and `F8` /
+`Shift+F8` jump between them.
+
 ## CI / CD
 
 #### Dockerfile lint
@@ -412,6 +576,14 @@ Reads a GitHub Actions or GitLab CI YAML file:
   whose names start with `.` are not listed as jobs.
 
 The report opens in a new tab. Requires PyYAML.
+
+#### CI YAML lint
+
+Checks a GitLab CI / GitHub Actions YAML file for YAML syntax errors, tabs in
+indentation, trailing whitespace, mutable `:latest` image tags, hardcoded
+secret values and job stages that are not declared in `stages:`. Opens a
+line-based report and highlights the findings in the source buffer. Literal
+placeholders such as `${VAR}` or `changeme` are not reported as secrets.
 
 #### Generate GitHub Actions… / Generate GitLab CI…
 
@@ -479,6 +651,13 @@ Replaces detected secrets and complete private-key blocks with `***` in the
 selection or whole tab. If nothing is detected, the status bar says so and the
 text is unchanged. This is a normal in-place edit and can be undone.
 
+#### .env → Kubernetes Secret… / Kubernetes Secret → .env
+
+**.env → Kubernetes Secret…** prompts for a Secret name (RFC 1123 validated,
+default `app-secret`) and builds a `kind: Secret` manifest with base64-encoded
+`data` entries. **Kubernetes Secret → .env** decodes the `data` section of a
+Secret back into `KEY=VALUE` lines.
+
 #### Config keys: compare with clipboard
 
 Compares the selection or whole tab with the text on the clipboard, key by key.
@@ -493,6 +672,23 @@ Up to 50 keys are shown per section. Values of keys that look like secrets
 (`secret`, `token`, `password`, `api_key`, `private_key`, …) are masked as
 `***`, and long values are shortened. The comparison understands `.env`, JSON,
 YAML and INI files. The clipboard must not be empty.
+
+#### SSH authorized_keys audit
+
+Checks `authorized_keys` lines without printing key material. It reports
+invalid lines and invalid base64 blobs, the key type and SHA-256 fingerprint
+of each valid key (and its comment), duplicate keys, legacy/weak key types
+(`ssh-dss`, `ssh-rsa`), and restrictions such as `command=`, `from=` and
+`permit-*`. Inline problem highlighting marks reported lines.
+
+#### High-entropy scan
+
+Looks for token-like strings (`[A-Za-z0-9+/=_-]{20,}`) whose Shannon entropy
+is at least 4.2 bits/character and that contain at least two character
+classes. Known secrets, private-key blocks, placeholder values and strings
+inside URLs or file paths are skipped. Only a masked preview of each candidate
+is printed, so the token itself is not exposed in the report. Inline problem
+highlighting marks reported lines.
 
 ## Network
 
@@ -726,6 +922,34 @@ when there is data and `GET` otherwise. Multipart forms (`-F`/`--form`) and
 uploads (`-T`/`--upload-file`) are not supported and produce a warning. The
 generated Python code uses `verify=False` for `-k` and a 30-second timeout.
 
+#### Mask logs
+
+Masks IPv4 addresses (`<IP>`), e-mail addresses (`<EMAIL>`), bearer tokens
+(`<BEARER>`), secrets and private-key blocks (`***`) in place in the selection
+or whole tab. Useful before pasting a log into a ticket or chat.
+
+#### Parse HTTP response
+
+Splits a raw HTTP response (captured with `curl -i` or similar) into its
+status line, headers and body. The report shows `Status: <code> <reason>
+(<version>)`, headers as formatted JSON and the body text. The first line must
+look like `HTTP/1.1 200 OK`.
+
+#### Access log → CSV
+
+Converts nginx/Apache Common or Combined access log lines into CSV with the
+columns `ip,time,method,path,protocol,status,bytes,referer,user_agent`. Lines
+that do not match are skipped; the dash for an unknown byte count becomes an
+empty cell.
+
+#### Parse User-Agent
+
+Collects unique User-Agent strings from quoted log fields, `User-Agent:` HTTP
+headers, or a single bare string, sorted by frequency. Each entry reports the
+count, a best-effort `bot` flag, browser (`Edge`, `Opera`, `Chrome`,
+`Firefox`, `Safari`) and OS (`Android`, `iOS`, `Windows`, `macOS`, `Linux`)
+classifications, plus the original string as JSON.
+
 ## Generate
 
 #### Insert UUID v4 / Copy UUID v4
@@ -741,20 +965,36 @@ bits). **Insert** writes it at the cursor; **Copy** puts it on the clipboard.
 
 #### Random password…
 
-Prompts for a length from 8 to 128 characters (default 20), generates a
-cryptographically secure password and copies it to the clipboard. The result
-always contains at least one lowercase letter, one uppercase letter, one digit
-and one symbol. Symbols come from `!@#$%^&*()-_=+[]{}:,.?`.
+Opens a dialog with two modes: **Characters** and **Passphrase**.
+
+- **Characters**: length (4–256, default 20) and the character classes
+  **Letters (a-z, A-Z)**, **Digits (0-9)** and **Special characters**
+  (`!@#$%^&*()-_=+[]{}:,.?`). At least one class must remain enabled; every
+  enabled class is guaranteed to appear at least once. You can also **avoid
+  ambiguous characters** (`0/O`, `1/l/I`, …) and exclude arbitrary characters.
+- **Passphrase**: word count (2–16, default 5), word separator (default `-`),
+  capitalisation and an optional extra digit. Uses `/usr/share/dict/words`
+  when available, otherwise a bundled wordlist.
+
+The dialog shows a live **preview**, an estimated strength in bits
+(**Weak / Fair / Strong / Very strong**), a **↻** button to generate another
+candidate, a **Count** field (1–20, one value per line) and an **Insert into
+active tab** checkbox. Dialog settings are remembered between runs.
+
+On **OK** the value is always copied to the clipboard and, with the checkbox
+enabled, inserted at the cursor in the active tab. **Cancel** inserts nothing.
 
 #### Random hex token… / Random Base64 token…
 
-Prompt for a number of bytes from 1 to 1024 (default 32) and copy the token to
-the clipboard. The hex token uses two hexadecimal characters per byte; the
-Base64 token is URL-safe and has no `=` padding.
+Prompt for a number of bytes from 1 to 1024 (default 32) and choose whether to
+insert the token into the active tab; it is always copied to the clipboard as
+well. The hex token uses two hexadecimal characters per byte; the Base64 token
+is URL-safe and has no `=` padding.
 
 #### Random port
 
-Copies a random port in the range 1024–65535 to the clipboard.
+Generates a random port in the range 1024–65535, copies it to the clipboard and
+inserts it into the active tab when **Insert into active tab** is enabled.
 
 ## Hashes
 
@@ -784,6 +1024,14 @@ subject, issuer, serial number, `not before` / `not after` in UTC, signature
 algorithm, SHA-256 fingerprint and the DNS/IP subject alternative names. The
 first certificate in a chain is described.
 
+#### Check PEM certificate expiry
+
+Requires the `cryptography` package. Finds every `-----BEGIN CERTIFICATE-----`
+block in the selection or whole tab and reports its line number, subject and
+`not after` date with a severity: `[error] expired`, `[warning] not valid yet`
+or `[warning] expires in N day(s)` when 30 days or fewer remain, and `[info]`
+otherwise. Use it to check a certificate chain pasted into a buffer.
+
 #### HMAC-SHA1… / HMAC-SHA256… / HMAC-SHA512…
 
 Prompts for a secret key, computes the hexadecimal HMAC of the selection or
@@ -809,6 +1057,38 @@ values matched by each field. Month and weekday names (`JAN`…`DEC`,
 `SUN`…`SAT`), lists, ranges and steps are supported. Sunday may be written as
 `0` or `7` and is reported as `0`. This tool validates and expands the
 expression; it does not calculate the next run time.
+
+#### Shell quote / Shell unquote
+
+**Shell quote** quotes each line as a single shell-safe word using POSIX
+quoting (`shlex.quote`); empty lines become `''`. **Shell unquote** splits a
+shell command line into one argument per line (`shlex.split`), respecting
+quotes and backslash escapes. Both work **in place**.
+
+#### systemd unit lint
+
+Checks a systemd unit file and reports line-based `[error]` / `[warning]` /
+`[info]` findings: key/value lines outside a section, malformed lines,
+duplicate keys in a section, unusual section names, invalid boolean values
+for common hardening keys, invalid `Restart=` values, `User=root`, missing
+`ExecStart=` in `[Service]` and trailing whitespace. Reported lines are
+highlighted in the source buffer.
+
+#### Substitute ${VAR}…
+
+Prompts for `KEY=VALUE` lines (the values from the previous run are
+pre-filled) and replaces `$VAR` and `${VAR}` in the selection or whole tab.
+Missing variables are left untouched and listed in the status bar as
+`Unresolved variables: …`. The entered values are remembered for the next
+run.
+
+#### Explain crontab
+
+Explains every active line of a crontab file. Environment assignments are
+reported as such; schedule lines are validated using the same rules as
+**Cron expression…** and expanded field by field, followed by the command.
+Malformed lines produce `[error]` entries. Reported lines are highlighted in
+the source buffer.
 
 ## JWT, timestamps and comparison
 

@@ -10,6 +10,7 @@ The andrometaculasters directory is migrated to bufferly on first launch.
 """
 
 import base64
+import binascii
 import csv
 import difflib
 import hashlib
@@ -18,6 +19,7 @@ import html
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -26,6 +28,7 @@ import shutil
 import string
 import sys
 import tempfile
+import textwrap
 import time
 import tokenize
 import uuid
@@ -79,6 +82,7 @@ from PySide6.QtGui import (
     QIcon,
     QImage,
     QKeySequence,
+    QLinearGradient,
     QPainter,
     QPalette,
     QPen,
@@ -115,6 +119,8 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTabBar,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QTextBrowser,
     QTextEdit,
@@ -1055,23 +1061,121 @@ def port_lookup(text):
     return "\n".join(f"{port}/tcp: {COMMON_PORTS[port]}" for port in matches)
 
 
-def random_password(length=20, symbols=True):
-    """A random password that always has upper, lower and digit characters."""
-    length = max(4, int(length))
-    alphabet = string.ascii_letters + string.digits
-    if symbols:
-        alphabet += "!@#$%^&*()-_=+[]{}:,.?"
-    while True:
-        password = "".join(secrets.choice(alphabet) for _ in range(length))
-        if not any(char.islower() for char in password):
+PASSWORD_SYMBOLS = "!@#$%^&*()-_=+[]{}:,.?"
+AMBIGUOUS_CHARS = "0O1lI|`'\""
+# Fallback wordlist for passphrases when a system dictionary is unavailable.
+PASSPHRASE_WORDS = " ".join((
+    "anchor apple arrow autumn basket beacon birch blossom breeze bridge",
+    "brook canyon cedar cherry circle cliff cloud clover coast comet",
+    "copper coral creek crystal cypress dawn delta desert diamond dolphin",
+    "dragon dune eagle echo elm ember equator fern finch flame forest",
+    "fossil fountain fox galaxy garden garnet glacier goose granite grapes",
+    "grove harbor hawk hazel heron hill horizon island ivory jade jasper",
+    "juniper canyon kestrel lagoon lantern laurel lemon lily linnet lotus",
+    "maple marble meadow meteor mint mirror moss mountain nectar night",
+    "oasis ocean olive orchid otter owl palm panther papaya pebble pelican",
+    "pepper pine plateau plum pond prairie quartz quail quartz rabbit",
+    "rainbow raven reed reef ridge river robin rocket rose ruby sage",
+    "sail salmon sandal sapphire savanna sparrow spruce starling stone",
+    "sunset summit swallow tangerine teal thistle thunder timber tulip",
+    "turtle valley velvet violet walnut willow winter wren yellow zephyr",
+)).split()
+
+
+def password_alphabet(letters=True, digits=True, symbols=True,
+                      exclude="", ambiguous=False):
+    """Build the character pools allowed by the generator settings."""
+    blocked = set(str(exclude or ""))
+    if ambiguous:
+        blocked.update(AMBIGUOUS_CHARS)
+    pools = []
+    for enabled, source in (
+        (letters, string.ascii_letters),
+        (digits, string.digits),
+        (symbols, PASSWORD_SYMBOLS),
+    ):
+        if enabled:
+            pool = "".join(char for char in source if char not in blocked)
+            if pool:
+                pools.append(pool)
+    return pools
+
+
+def random_password(length=20, letters=True, digits=True, symbols=True,
+                    exclude="", ambiguous=False):
+    """A random password built from the enabled character classes.
+
+    Each enabled class (letters, digits, symbols) is guaranteed to appear
+    at least once. Raises ValueError when no character class is selected.
+    """
+    pools = password_alphabet(
+        letters=letters, digits=digits, symbols=symbols,
+        exclude=exclude, ambiguous=ambiguous,
+    )
+    if not pools:
+        raise ValueError("select at least one character set")
+    length = max(4, int(length), len(pools))
+    required = [secrets.choice(pool) for pool in pools]
+    alphabet = "".join(pools)
+    rest = [secrets.choice(alphabet) for _ in range(length - len(required))]
+    chars = required + rest
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def passphrase_wordlist():
+    """Use a system dictionary when it is large enough, else bundled words."""
+    for candidate in ("/usr/share/dict/words", "/usr/share/dict/american-english"):
+        path = Path(candidate)
+        if not path.exists():
             continue
-        if not any(char.isupper() for char in password):
+        try:
+            words = tuple(
+                raw.strip().lower()
+                for raw in path.read_text(
+                    encoding="utf-8", errors="ignore"
+                ).splitlines()
+                if 3 <= len(raw.strip()) <= 10 and raw.strip().isalpha()
+            )
+            if len(words) >= 1024:
+                return words
+        except OSError:
             continue
-        if not any(char.isdigit() for char in password):
-            continue
-        if symbols and not any(not char.isalnum() for char in password):
-            continue
-        return password
+    return PASSPHRASE_WORDS
+
+
+def random_passphrase(words=5, separator="-", capitalize=False, digits=False,
+                      wordlist=None):
+    """Generate a passphrase from randomly chosen dictionary words."""
+    words = max(2, int(words))
+    pool = wordlist or passphrase_wordlist()
+    if not pool:
+        raise ValueError("empty passphrase word list")
+    chosen = [secrets.choice(pool) for _ in range(words)]
+    if capitalize:
+        chosen = [item.capitalize() for item in chosen]
+    if digits:
+        index = secrets.randbelow(words)
+        chosen[index] = chosen[index] + str(secrets.randbelow(10))
+    return str(separator).join(chosen)
+
+
+def password_entropy_bits(length, alphabet_size):
+    """Estimate password strength in bits for a given length and pool size."""
+    if alphabet_size <= 1 or length <= 0:
+        return 0
+    return int(round(length * math.log2(alphabet_size)))
+
+
+def password_strength(bits):
+    """Strength bucket label key for an entropy estimate in bits."""
+    if bits < 40:
+        return 'Weak'
+    if bits < 60:
+        return 'Fair'
+    if bits < 90:
+        return 'Strong'
+    return 'Very strong'
 
 
 def uuid7():
@@ -1394,6 +1498,581 @@ def json_to_query(text):
                 rendered = str(item)
             pairs.append((str(key), rendered))
     return urlencode(pairs)
+
+
+def json_to_csv(text, delimiter=","):
+    """Convert a JSON array of objects (or one object) into CSV."""
+    delimiter = delimiter or ","
+    if len(delimiter) != 1:
+        raise ValueError("the delimiter must be one character")
+    data = json.loads(text)
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list):
+        raise ValueError("a JSON object or array of objects is required")
+    rows = []
+    for item in data:
+        if not isinstance(item, dict):
+            raise ValueError("every row must be a JSON object")
+        row = {}
+        for key, value in item.items():
+            if value is None:
+                rendered = ""
+            elif isinstance(value, bool):
+                rendered = "true" if value else "false"
+            elif isinstance(value, (dict, list)):
+                rendered = json.dumps(value, ensure_ascii=False)
+            else:
+                rendered = str(value)
+            row[str(key)] = rendered
+        rows.append(row)
+    if not rows:
+        return ""
+    fields = []
+    for row in rows:
+        for key in row:
+            if key not in fields:
+                fields.append(key)
+    buffer = io.StringIO()
+    writer = csv.DictWriter(
+        buffer, fieldnames=fields, delimiter=delimiter, lineterminator="\n"
+    )
+    writer.writeheader()
+    writer.writerows(rows)
+    return buffer.getvalue()
+
+
+def yaml_to_dotenv(text):
+    """Convert a flat YAML mapping into .env lines."""
+    if not HAS_YAML:
+        raise RuntimeError("PyYAML is not installed")
+    data = yaml.safe_load(text)
+    if not isinstance(data, dict):
+        raise ValueError("a YAML mapping is required")
+    return json_to_dotenv(json.dumps(data, ensure_ascii=False))
+
+
+def dotenv_to_yaml(text):
+    """Convert .env lines into YAML."""
+    if not HAS_YAML:
+        raise RuntimeError("PyYAML is not installed")
+    return json_to_yaml(dotenv_to_json(text))
+
+
+def csv_to_sql(text, table="rows", delimiter=","):
+    """Convert a CSV file with a header row into SQL INSERT statements."""
+    delimiter = delimiter or ","
+    if len(delimiter) != 1:
+        raise ValueError("the delimiter must be one character")
+    table = (table or "rows").strip()
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", table):
+        raise ValueError("invalid SQL table name")
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    rows = [row for row in reader if any(cell.strip() for cell in row)]
+    if not rows:
+        return ""
+    header = rows[0]
+    if not header or not any(name.strip() for name in header):
+        raise ValueError("the CSV has no header row")
+
+    def quote_ident(name):
+        return '"' + name.strip().replace('"', '""') + '"'
+
+    def quote_value(value):
+        return "NULL" if value == "" else "'" + value.replace("'", "''") + "'"
+
+    columns = ", ".join(quote_ident(name) for name in header)
+    lines = [f"INSERT INTO {table} ({columns}) VALUES"]
+    tuples = []
+    for row in rows[1:]:
+        values = [
+            quote_value(row[index] if index < len(row) else "")
+            for index in range(len(header))
+        ]
+        tuples.append("  (" + ", ".join(values) + ")")
+    if not tuples:
+        return ""
+    return "\n".join(lines) + "\n" + ",\n".join(tuples) + ";\n"
+
+
+_PATH_CANDIDATE = re.compile(
+    r"(?<![A-Za-z0-9_:/\\.-])/?"
+    r"(?:(?:\.{1,2}/)?[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+"
+    r"|(?<![A-Za-z0-9_:/\\.-])[A-Za-z]:\\[A-Za-z0-9_.\\-]+"
+)
+
+
+def extract_paths(text):
+    """All unique file-like paths in the text, in order of appearance."""
+    cleaned = _URL_CANDIDATE.sub(" ", text)
+    found = []
+    seen = set()
+    for match in _PATH_CANDIDATE.finditer(cleaned):
+        value = match.group().rstrip(".,:;)]}\"'")
+        if value and value not in seen:
+            seen.add(value)
+            found.append(value)
+    return found
+
+
+_IMAGE_REF_CANDIDATE = re.compile(
+    r"(?<![A-Za-z0-9_./:@-])"
+    r"(?:[A-Za-z0-9][A-Za-z0-9._-]*(?::\d+)?/)*"
+    r"[a-z0-9][a-z0-9._-]*"
+    r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?"
+    r"(?:@sha256:[a-fA-F0-9]{64})?"
+)
+_FILE_SUFFIXES = (
+    ".py", ".js", ".ts", ".json", ".yaml", ".yml", ".toml", ".log",
+    ".txt", ".md", ".sh", ".conf", ".ini", ".csv", ".xml", ".html",
+)
+
+
+def extract_image_refs(text):
+    """All unique container image references in logs or manifests."""
+    cleaned = _URL_CANDIDATE.sub(" ", text)
+    found = []
+    seen = set()
+    for match in _IMAGE_REF_CANDIDATE.finditer(cleaned):
+        value = match.group()
+        if value.lower().endswith(_FILE_SUFFIXES):
+            continue
+        has_registry = "/" in value and (
+            "." in value.split("/", 1)[0] or ":" in value.split("/", 1)[0]
+        )
+        has_tag = ":" in value.rsplit("/", 1)[-1]
+        has_digest = "@sha256:" in value
+        if not (has_registry or has_tag or has_digest):
+            continue
+        if value not in seen:
+            seen.add(value)
+            found.append(value)
+    return found
+
+
+def sort_lines_by_field(text, delimiter=",", field=0, reverse=False):
+    """Sort lines by the 0-based (or negative) field of a delimited line."""
+    delimiter = delimiter or ","
+    if len(delimiter) != 1:
+        raise ValueError("the delimiter must be one character")
+    lines = text.splitlines()
+
+    def key(line):
+        parts = line.split(delimiter)
+        index = int(field)
+        if -len(parts) <= index < len(parts):
+            return parts[index].strip().lower()
+        return ""
+
+    return _join_lines(sorted(lines, key=key, reverse=reverse), text)
+
+
+def wrap_lines(text, width=80):
+    """Hard-wrap long lines to ``width`` columns, keeping indentation."""
+    width = max(20, int(width))
+    out = []
+    for line in text.splitlines():
+        if len(line) <= width or not line.strip():
+            out.append(line)
+            continue
+        indent = line[:len(line) - len(line.lstrip(" \t"))]
+        body = line.lstrip(" \t")
+        parts = textwrap.wrap(
+            body,
+            width=max(20, width - len(indent)),
+            subsequent_indent=indent,
+            break_long_words=True,
+            break_on_hyphens=False,
+            replace_whitespace=False,
+        )
+        out.extend(parts or [line])
+    return _join_lines(out, text)
+
+
+# --------------------------------------------------- JSON structure helpers
+
+
+def _json_path_tokens(path):
+    """Parse a compact JSONPath-like expression ($.a.b[0].c, $[*].id)."""
+    value = (path or "$").strip()
+    if value.startswith("$"):
+        value = value[1:]
+    tokens = []
+    index = 0
+    while index < len(value):
+        char = value[index]
+        if char == ".":
+            index += 1
+            if index < len(value) and value[index] == "*":
+                tokens.append("*")
+                index += 1
+                continue
+            start = index
+            while index < len(value) and value[index] not in ".[*":
+                index += 1
+            if index == start:
+                raise ValueError("empty field in JSON path")
+            tokens.append(value[start:index])
+        elif char == "[":
+            end = value.find("]", index)
+            if end == -1:
+                raise ValueError("unclosed '[' in JSON path")
+            inner = value[index + 1:end].strip().strip("\"'")
+            tokens.append("*" if inner == "*" else inner)
+            index = end + 1
+        else:
+            raise ValueError(f"unexpected character {char!r} in JSON path")
+    return tokens
+
+
+def json_path_extract(text, path="$"):
+    """Return matches of a simple JSON path as formatted JSON."""
+    data = json.loads(text)
+    current = [data]
+    for token in _json_path_tokens(path):
+        nxt = []
+        for item in current:
+            if token == "*":
+                if isinstance(item, dict):
+                    nxt.extend(item.values())
+                elif isinstance(item, list):
+                    nxt.extend(item)
+            elif isinstance(item, dict) and token in item:
+                nxt.append(item[token])
+            elif isinstance(item, list) and token.isdigit():
+                position = int(token)
+                if position < len(item):
+                    nxt.append(item[position])
+        current = nxt
+    if not current:
+        raise ValueError("no matches for the given JSON path")
+    result = current[0] if len(current) == 1 else current
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+def _flatten_json_value(value, prefix, sep, out):
+    if isinstance(value, dict):
+        if not value and prefix:
+            out[prefix] = {}
+        for key, item in value.items():
+            path = f"{prefix}{sep}{key}" if prefix else str(key)
+            _flatten_json_value(item, path, sep, out)
+    elif isinstance(value, list):
+        if not value and prefix:
+            out[prefix] = []
+        for position, item in enumerate(value):
+            path = f"{prefix}{sep}{position}" if prefix else str(position)
+            _flatten_json_value(item, path, sep, out)
+    else:
+        out[prefix] = value
+
+
+def flatten_json(text, sep="."):
+    """Flatten a JSON document into single-key paths."""
+    if not sep:
+        raise ValueError("the separator cannot be empty")
+    out = {}
+    _flatten_json_value(json.loads(text), "", sep, out)
+    return json.dumps(out, indent=2, ensure_ascii=False)
+
+
+def _json_unflatten_set(container, parts, value):
+    head = parts[0]
+    if len(parts) == 1:
+        if isinstance(container, list):
+            if not head.isdigit():
+                raise ValueError(f"expected an array index, got {head!r}")
+            position = int(head)
+            while len(container) <= position:
+                container.append(None)
+            container[position] = value
+        else:
+            container[head] = value
+        return
+    if isinstance(container, list):
+        if not head.isdigit():
+            raise ValueError(f"expected an array index, got {head!r}")
+        position = int(head)
+        while len(container) <= position:
+            container.append(None)
+        if container[position] is None:
+            container[position] = [] if parts[1].isdigit() else {}
+        elif not isinstance(container[position], (list, dict)):
+            raise ValueError(f"conflicting value at index {position}")
+        child = container[position]
+    else:
+        existing = container.get(head)
+        if existing is None:
+            existing = [] if parts[1].isdigit() else {}
+            container[head] = existing
+        elif not isinstance(existing, (list, dict)):
+            raise ValueError(f"conflicting value at key {head!r}")
+        child = existing
+    _json_unflatten_set(child, parts[1:], value)
+
+
+def unflatten_json(text, sep="."):
+    """Rebuild a nested JSON document from flattened key paths."""
+    if not sep:
+        raise ValueError("the separator cannot be empty")
+    flat = json.loads(text)
+    if not isinstance(flat, dict):
+        raise ValueError("a JSON object is required")
+    root = [] if any(str(key).split(sep, 1)[0].isdigit() for key in flat) else {}
+    for key, value in sorted(flat.items()):
+        parts = str(key).split(sep)
+        if any(not part for part in parts):
+            raise ValueError(f"empty path segment in {key!r}")
+        _json_unflatten_set(root, parts, value)
+    return json.dumps(root, indent=2, ensure_ascii=False)
+
+
+def _json_collect_objects(value):
+    """All dicts in a JSON value, including items of arrays."""
+    if isinstance(value, dict):
+        yield value
+    elif isinstance(value, list):
+        for item in value:
+            yield from _json_collect_objects(item)
+
+
+def _js_identifier(key):
+    safe = re.sub(r"[^A-Za-z0-9_$]", "_", str(key))
+    if not safe:
+        safe = "field"
+    return safe if not safe[0].isdigit() else "_" + safe
+
+
+def _go_field_name(key):
+    parts = [part for part in re.split(r"[^A-Za-z0-9]+", str(key)) if part]
+    if not parts:
+        return "Field"
+    return "".join(part[:1].upper() + part[1:] for part in parts)
+
+
+def _infer_types(values):
+    """Collect Python-ish categories from a list of sample values."""
+    categories = set()
+    for value in values:
+        if value is None:
+            categories.add("null")
+        elif isinstance(value, bool):
+            categories.add("bool")
+        elif isinstance(value, (int, float)):
+            categories.add("number")
+        elif isinstance(value, str):
+            categories.add("string")
+        elif isinstance(value, list):
+            categories.add("array")
+        elif isinstance(value, dict):
+            categories.add("object")
+    return categories
+
+
+def json_to_typescript(text, name="Root"):
+    """Generate a TypeScript interface from a JSON example."""
+    data = json.loads(text)
+    objects = list(_json_collect_objects(data))
+    if not objects:
+        raise ValueError("no JSON object found")
+    keys = []
+    for obj in objects:
+        for key in obj:
+            if key not in keys:
+                keys.append(key)
+
+    def type_of(values, depth):
+        categories = _infer_types(values)
+        if "null" in categories and len(categories) == 1:
+            return "null"
+        parts = []
+        for category in sorted(categories - {"null"}):
+            if category == "string":
+                parts.append("string")
+            elif category == "number":
+                parts.append("number")
+            elif category == "bool":
+                parts.append("boolean")
+            elif category == "array":
+                items = [item for value in values if isinstance(value, list)
+                         for item in value]
+                inner = type_of(items, depth + 1) if items else "unknown"
+                parts.append(f"{inner}[]" if " " not in inner else f"({inner})[]")
+            elif category == "object" and depth < 4:
+                nested = [value for value in values if isinstance(value, dict)]
+                nested_keys = []
+                for obj in nested:
+                    for key in obj:
+                        if key not in nested_keys:
+                            nested_keys.append(key)
+                fields = []
+                for key in nested_keys:
+                    present = [obj[key] for obj in nested if key in obj]
+                    optional = "?" if len(present) < len(nested) else ""
+                    fields.append(
+                        f"  {_js_identifier(key)}{optional}: "
+                        f"{type_of(present, depth + 1)};"
+                    )
+                parts.append(
+                    "{\n" + "\n".join(fields) + "\n}" if fields else "object"
+                )
+            else:
+                parts.append("Record<string, unknown>")
+        rendered = " | ".join(parts) or "unknown"
+        if "null" in categories:
+            rendered += " | null"
+        return rendered
+
+    lines = [f"export interface {_js_identifier(name)} {{"]
+    for key in keys:
+        present = [obj[key] for obj in objects if key in obj]
+        optional = "?" if len(present) < len(objects) else ""
+        lines.append(
+            f"  {_js_identifier(key)}{optional}: {type_of(present, 0)};"
+        )
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def json_to_go_struct(text, name="Root"):
+    """Generate a Go struct from a JSON example."""
+    data = json.loads(text)
+    objects = list(_json_collect_objects(data))
+    if not objects:
+        raise ValueError("no JSON object found")
+
+    def struct_fields(objs, depth):
+        keys = []
+        for obj in objs:
+            for key in obj:
+                if key not in keys:
+                    keys.append(key)
+        lines = []
+        for key in keys:
+            present = [obj[key] for obj in objs if key in obj]
+            optional = len(present) < len(objs)
+            field_type = type_of(present, depth)
+            if optional and not field_type.startswith("*"):
+                field_type = "*" + field_type
+            tag = str(key).replace('"', '\\"')
+            omitempty = ",omitempty" if optional else ""
+            lines.append(
+                f"{_go_field_name(key)} {field_type} `json:\"{tag}{omitempty}\"`"
+            )
+        return lines
+
+    def type_of(values, depth):
+        categories = _infer_types(values)
+        if "null" in categories and len(categories) == 1:
+            return "any"
+        nullable = "null" in categories
+        parts = []
+        for category in sorted(categories - {"null"}):
+            if category == "string":
+                parts.append("string")
+            elif category == "number":
+                numbers = [
+                    v for v in values
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                ]
+                parts.append(
+                    "int64" if all(float(v).is_integer() for v in numbers)
+                    else "float64"
+                )
+            elif category == "bool":
+                parts.append("bool")
+            elif category == "array":
+                items = [item for value in values if isinstance(value, list)
+                         for item in value]
+                parts.append(
+                    "[]" + (type_of(items, depth + 1) if items else "any")
+                )
+            elif category == "object" and depth < 4:
+                nested = [value for value in values if isinstance(value, dict)]
+                fields = struct_fields(nested, depth + 1)
+                parts.append(
+                    "struct {\n"
+                    + "\n".join("  " + line for line in fields)
+                    + "\n}"
+                    if fields else "struct{}"
+                )
+            else:
+                parts.append("map[string]any")
+        result = parts[0] if len(parts) == 1 else "any"
+        return "*" + result if nullable else result
+
+    fields = struct_fields(objects, 0)
+    return f"type {_js_identifier(name)} struct {{\n" + "\n".join(
+        "  " + line for line in fields
+    ) + "\n}\n"
+
+
+def json_to_schema(text, title=None):
+    """Infer a JSON Schema draft from a JSON example."""
+    root = json.loads(text)
+
+    def schema_of(values, depth):
+        categories = _infer_types(values)
+        types = sorted(categories - {"null"})
+        if "null" in categories:
+            types.append("null")
+        if not types:
+            return {}
+        result = {"type": types[0] if len(types) == 1 else types}
+        if "object" in categories and depth < 6:
+            objects = [value for value in values if isinstance(value, dict)]
+            keys = []
+            for obj in objects:
+                for key in obj:
+                    if key not in keys:
+                        keys.append(key)
+            props = {}
+            required = []
+            for key in keys:
+                present = [obj[key] for obj in objects if key in obj]
+                props[str(key)] = schema_of(present, depth + 1)
+                if len(present) == len(objects):
+                    required.append(str(key))
+            if props:
+                result["properties"] = props
+            if required:
+                result["required"] = required
+        if "array" in categories and depth < 6:
+            items = [item for value in values if isinstance(value, list)
+                     for item in value]
+            if items:
+                result["items"] = schema_of(items, depth + 1)
+        return result
+
+    schema = {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        **schema_of([root], 0),
+    }
+    if title:
+        schema["title"] = title
+    return json.dumps(schema, indent=2, ensure_ascii=False)
+
+
+def json_deep_diff(left_text, right_text):
+    """Compare two JSON documents key by key after flattening them."""
+    left = json.loads(flatten_json(left_text))
+    right = json.loads(flatten_json(right_text))
+    added = [key for key in right if key not in left]
+    removed = [key for key in left if key not in right]
+    changed = [key for key in left if key in right and left[key] != right[key]]
+    lines = [
+        f"JSON diff: {len(added)} added, {len(removed)} removed, "
+        f"{len(changed)} changed"
+    ]
+    for key in sorted(added):
+        lines.append(f"+ {key}: {json.dumps(right[key], ensure_ascii=False)[:120]}")
+    for key in sorted(removed):
+        lines.append(f"- {key}: {json.dumps(left[key], ensure_ascii=False)[:120]}")
+    for key in sorted(changed):
+        before = json.dumps(left[key], ensure_ascii=False)[:80]
+        after = json.dumps(right[key], ensure_ascii=False)[:80]
+        lines.append(f"~ {key}: {before} -> {after}")
+    return "\n".join(lines) + "\n"
 
 
 # ----------------------------------------------------- more data utilities
@@ -3209,6 +3888,678 @@ def mask_secrets_text(text):
     return "".join(parts)
 
 
+_CI_SECRET_LINE = re.compile(
+    r"^\s*(?:[A-Za-z0-9]+[_-])*"
+    r"(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)"
+    r"\s*:\s*[\"']?([^\s\"'#]+)",
+    re.IGNORECASE,
+)
+_CI_LATEST_IMAGE = re.compile(r"\bimage\s*:\s*[\"']?[^\s\"']+:latest\b", re.I)
+_CI_STAGES_BLOCK = re.compile(r"^stages:\s*(?:#.*)?$")
+_CI_STAGE_ITEM = re.compile(r"^\s+-\s+[\"']?([A-Za-z0-9_.-]+)")
+_CI_STAGE_REF = re.compile(r"^\s*stage:\s*[\"']?([A-Za-z0-9_.-]+)")
+_GITLAB_DEFAULT_STAGES = {"build", "test", "deploy"}
+
+
+def lint_ci_yaml(text):
+    """Check CI YAML for common mistakes and return a line-based report."""
+    if not HAS_YAML:
+        raise RuntimeError("PyYAML is not installed")
+    lines = text.splitlines()
+    findings = []
+    try:
+        yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        line = exception_line(exc)
+        findings.append((line, "error", f"YAML parse error: {exc}"))
+
+    declared_stages = set()
+    in_stages = False
+    for number, line in enumerate(lines, 1):
+        if "\t" in line[:len(line) - len(line.lstrip())]:
+            findings.append((number, "error", "tabs are not allowed in YAML indentation"))
+        if line.rstrip() != line:
+            findings.append((number, "info", "trailing whitespace"))
+        if _CI_STAGES_BLOCK.match(line):
+            in_stages = True
+            continue
+        if in_stages:
+            item = _CI_STAGE_ITEM.match(line)
+            if item:
+                declared_stages.add(item.group(1))
+                continue
+            if line.strip() and not line.lstrip().startswith("#"):
+                in_stages = False
+        if _CI_LATEST_IMAGE.search(line):
+            findings.append(
+                (number, "warning", "image uses the mutable ':latest' tag")
+            )
+        secret = _CI_SECRET_LINE.match(line)
+        if secret is not None and not _looks_like_placeholder(secret.group(2)):
+            findings.append(
+                (number, "error", "hardcoded secret value in CI configuration")
+            )
+
+    allowed = declared_stages or _GITLAB_DEFAULT_STAGES
+    for number, line in enumerate(lines, 1):
+        stage = _CI_STAGE_REF.match(line)
+        if stage and stage.group(1) not in allowed:
+            findings.append(
+                (number, "warning", f"stage '{stage.group(1)}' is not declared")
+            )
+
+    findings.sort(key=lambda item: (item[0], item[1]))
+    header = f"CI YAML check: {len(findings)} issue(s)"
+    rows = [
+        f"Line {line}: [{severity}] {message}"
+        for line, severity, message in findings
+    ]
+    return "\n".join([header] + rows) + "\n"
+
+
+def dotenv_to_k8s_secret(text, name="app-secret"):
+    """Encode .env key/value lines as a Kubernetes Secret manifest."""
+    validate_kubernetes_name(name)
+    values = json.loads(dotenv_to_json(text))
+    if not values:
+        raise ValueError("no KEY=VALUE entries found")
+    encoded = {
+        str(key): base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+        for key, value in values.items()
+    }
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": name},
+        "type": "Opaque",
+        "data": encoded,
+    }
+    return json_to_yaml(json.dumps(manifest))
+
+
+def k8s_secret_to_dotenv(text):
+    """Decode the ``data`` section of a Kubernetes Secret into .env lines."""
+    if HAS_YAML:
+        manifest = yaml.safe_load(text)
+    else:
+        manifest = json.loads(text)
+    if not isinstance(manifest, dict):
+        raise ValueError("expected a Kubernetes Secret mapping")
+    if str(manifest.get("kind", "")).lower() != "secret":
+        raise ValueError("expected a Kubernetes Secret")
+    section = manifest.get("data") or {}
+    if not isinstance(section, dict):
+        raise ValueError("Secret 'data' must be a mapping")
+    values = {}
+    for key, encoded in section.items():
+        try:
+            values[str(key)] = base64.b64decode(
+                str(encoded), validate=True
+            ).decode("utf-8")
+        except Exception as exc:
+            raise ValueError(f"invalid base64 for {key}: {exc}") from exc
+    return json_to_dotenv(json.dumps(values, ensure_ascii=False))
+
+
+_K8S_NAME_LINE = re.compile(r"^\s*(name|namespace):\s*[\"']?([^\s\"'#]+)")
+
+
+def validate_k8s_names_report(text):
+    """Validate every ``name:``/``namespace:`` field in a manifest."""
+    names = 0
+    rows = []
+    for number, line in enumerate(text.splitlines(), 1):
+        match = _K8S_NAME_LINE.match(line)
+        if match is None:
+            continue
+        names += 1
+        value = match.group(2)
+        try:
+            validate_kubernetes_name(value)
+        except ValueError as exc:
+            rows.append(f"Line {number}: [error] invalid name '{value}': {exc}")
+        else:
+            rows.append(f"Line {number}: [info] valid name '{value}'")
+    issues = sum("[error]" in row for row in rows)
+    return "\n".join(
+        [f"Kubernetes names: {names} checked, {issues} issue(s)"] + rows
+    ) + "\n"
+
+
+_LOG_MASK_PATTERNS = (
+    (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "<IP>"),
+    (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<EMAIL>"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"), "<BEARER>"),
+)
+
+
+def mask_logs(text):
+    """Mask IPs, e-mails, bearer tokens and secrets in log text."""
+    spans = []
+    for pattern, replacement in _LOG_MASK_PATTERNS:
+        for match in pattern.finditer(text):
+            spans.append((match.start(), match.end(), replacement))
+    for item in _secret_findings(text):
+        spans.append((item[2], item[3], "***"))
+    for match in _PRIVATE_KEY_BLOCK.finditer(text):
+        spans.append((match.start(), match.end(), "***"))
+    if not spans:
+        return text
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    merged = []
+    for start, end, replacement in spans:
+        if merged and start < merged[-1][1]:
+            merged[-1] = (
+                merged[-1][0], max(merged[-1][1], end), merged[-1][2]
+            )
+        else:
+            merged.append((start, end, replacement))
+    parts = []
+    last = 0
+    for start, end, replacement in merged:
+        parts.append(text[last:start])
+        parts.append(replacement)
+        last = end
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+# ---------------------------------------------------- HTTP and log helpers
+
+
+def parse_http_response(text):
+    """Split a raw HTTP response into status line, headers and body."""
+    normalized = text.replace("\r\n", "\n")
+    match = re.match(r"^(HTTP/\S+)\s+(\d{3})\s*(.*)$", normalized.splitlines()[0])
+    if match is None:
+        raise ValueError("expected an HTTP status line such as 'HTTP/1.1 200 OK'")
+    head, separator, body = normalized.partition("\n\n")
+    if not separator:
+        lines = normalized.splitlines()
+        header_lines = [lines[0]]
+        for line in lines[1:]:
+            if not line.strip() or ":" not in line:
+                break
+            header_lines.append(line)
+        head = "\n".join(header_lines)
+        body = normalized[len(head):].lstrip("\n")
+    headers = {}
+    for line in head.splitlines()[1:]:
+        if ":" in line:
+            key, value = line.split(":", 1)
+            headers[key.strip()] = value.strip()
+    return (
+        f"Status: {match.group(2)} {match.group(3).strip()} ({match.group(1)})\n"
+        "Headers:\n"
+        + json.dumps(headers, indent=2, ensure_ascii=False)
+        + "\nBody:\n"
+        + body.rstrip("\n")
+        + "\n"
+    )
+
+
+_ACCESS_LOG_LINE = re.compile(
+    r'^(?P<ip>\S+)\s+\S+\s+\S+\s+\[(?P<time>[^\]]+)\]\s+'
+    r'"(?P<request>[^"]*)"\s+(?P<status>\d{3})\s+(?P<bytes>\d+|-)'
+    r'(?:\s+"(?P<referer>[^"]*)"\s+"(?P<agent>[^"]*)")?'
+)
+
+
+def access_log_to_csv(text):
+    """Convert Common/Combined access log lines into CSV."""
+    rows = []
+    for line in text.splitlines():
+        match = _ACCESS_LOG_LINE.match(line.strip())
+        if match is None:
+            continue
+        request = match.group("request").split()
+        method = request[0] if request else ""
+        path = request[1] if len(request) > 1 else ""
+        protocol = request[2] if len(request) > 2 else ""
+        size = match.group("bytes")
+        rows.append([
+            match.group("ip"),
+            match.group("time"),
+            method,
+            path,
+            protocol,
+            match.group("status"),
+            "" if size == "-" else size,
+            match.group("referer") or "",
+            match.group("agent") or "",
+        ])
+    if not rows:
+        raise ValueError("no Common/Combined access log lines found")
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow([
+        "ip", "time", "method", "path", "protocol",
+        "status", "bytes", "referer", "user_agent",
+    ])
+    writer.writerows(rows)
+    return buffer.getvalue()
+
+
+_UA_BOT = re.compile(
+    r"bot|crawler|spider|curl|wget|python-requests|go-http-client|"
+    r"kube-probe|prometheus|healthcheck|monitoring",
+    re.IGNORECASE,
+)
+_UA_BROWSERS = (
+    ("Edge", re.compile(r"Edg(?:e|A|iOS)?/", re.I)),
+    ("Opera", re.compile(r"OPR/|Opera", re.I)),
+    ("Chrome", re.compile(r"Chrome/|Chromium/", re.I)),
+    ("Firefox", re.compile(r"Firefox/|FxiOS/", re.I)),
+    ("Safari", re.compile(r"Safari/", re.I)),
+)
+_UA_OS = (
+    ("Android", re.compile(r"Android", re.I)),
+    ("iOS", re.compile(r"iPhone|iPad|iPod", re.I)),
+    ("Windows", re.compile(r"Windows", re.I)),
+    ("macOS", re.compile(r"Mac OS X|Macintosh", re.I)),
+    ("Linux", re.compile(r"Linux", re.I)),
+)
+
+
+def classify_user_agent(agent):
+    """Best-effort bot, browser and OS classification."""
+    browser = next(
+        (name for name, pattern in _UA_BROWSERS if pattern.search(agent)), ""
+    )
+    os_name = next(
+        (name for name, pattern in _UA_OS if pattern.search(agent)), ""
+    )
+    return {
+        "bot": bool(_UA_BOT.search(agent)),
+        "browser": browser,
+        "os": os_name,
+    }
+
+
+def parse_user_agent(text):
+    """Summarise unique User-Agent strings found in logs or headers."""
+    candidates = []
+    for match in re.finditer(r'"([^"]*(?:Mozilla|curl|wget|bot|Go-http|python)[^"]*)"', text, re.I):
+        candidates.append(match.group(1))
+    for line in text.splitlines():
+        match = re.match(r"(?i)^\s*user-agent\s*:\s*(.+)$", line)
+        if match:
+            candidates.append(match.group(1).strip())
+    if not candidates and text.strip() and "\n" not in text.strip():
+        candidates.append(text.strip())
+    counts = Counter(candidates)
+    result = []
+    for agent, count in counts.most_common():
+        info = classify_user_agent(agent)
+        result.append({"count": count, **info, "user_agent": agent})
+    if not result:
+        raise ValueError("no User-Agent strings found")
+    return json.dumps(result, indent=2, ensure_ascii=False)
+
+
+def check_hosts_file(text):
+    """Validate /etc/hosts lines and report duplicates or conflicts."""
+    hosts = {}
+    issues = []
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.split("#", 1)[0].strip()
+        if not stripped:
+            continue
+        parts = stripped.split()
+        raw_ip = parts[0]
+        try:
+            ipaddress.ip_address(raw_ip)
+        except ValueError:
+            issues.append((number, "error", f"invalid IP address '{raw_ip}'"))
+            continue
+        names = parts[1:]
+        if not names:
+            issues.append((number, "warning", "no host names on this line"))
+            continue
+        if len(names) != len(set(names)):
+            issues.append((number, "warning", "duplicate host name on this line"))
+        for host in names:
+            if host in hosts:
+                prev_line, prev_ip = hosts[host]
+                if prev_ip != raw_ip:
+                    issues.append((
+                        number, "error",
+                        f"host '{host}' already maps to {prev_ip} on line {prev_line}",
+                    ))
+                else:
+                    issues.append((
+                        number, "info",
+                        f"duplicate entry for '{host}' (line {prev_line})",
+                    ))
+            else:
+                hosts[host] = (number, raw_ip)
+    lines = [f"Hosts check: {len(hosts)} unique names, {len(issues)} issue(s)"]
+    lines.extend(
+        f"Line {number}: [{severity}] {message}"
+        for number, severity, message in issues
+    )
+    return "\n".join(lines) + "\n"
+
+
+# ------------------------------------------------- Linux config helpers
+
+
+def shell_quote(text):
+    """Quote each line as a single shell-safe word."""
+    lines = [shlex.quote(line) if line else "''" for line in text.splitlines()]
+    return _join_lines(lines, text)
+
+
+def shell_unquote(text):
+    """Split a shell command line into one argument per line."""
+    parts = shlex.split(text)
+    return "\n".join(parts) + ("\n" if parts and text.endswith("\n") else "")
+
+
+_SYSTEMD_SECTIONS = {
+    "Unit", "Service", "Install", "Timer", "Socket", "Mount",
+    "Automount", "Swap", "Target", "Path", "Slice", "Scope",
+}
+_SYSTEMD_BOOLEANS = {
+    "NoNewPrivileges", "PrivateTmp", "PrivateNetwork", "ProtectSystem",
+    "ProtectHome", "ReadOnlyPaths", "RemoveIPC", "RestrictSUIDSGID",
+}
+_SYSTEMD_RESTART = {
+    "no", "always", "on-success", "on-failure", "on-abnormal",
+    "on-watchdog", "on-abort",
+}
+
+
+def lint_systemd_unit(text):
+    """Check a systemd unit file and return a line-based report."""
+    issues = []
+    section = ""
+    seen = set()
+    has_exec_start = False
+    for number, line in enumerate(text.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", ";")):
+            continue
+        if line.rstrip() != line:
+            issues.append((number, "info", "trailing whitespace"))
+        header = re.fullmatch(r"\[([A-Za-z0-9@_.-]+)\]", stripped)
+        if header:
+            section = header.group(1)
+            if section.split("@", 1)[0] not in _SYSTEMD_SECTIONS:
+                issues.append((number, "warning", f"unusual section [{section}]"))
+            seen = set()
+            continue
+        if not section:
+            issues.append((number, "error", "key/value line outside a section"))
+            continue
+        if "=" not in stripped:
+            issues.append((number, "error", "expected a key=value line"))
+            continue
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if key in seen:
+            issues.append((number, "warning", f"duplicate key '{key}' in [{section}]"))
+        seen.add(key)
+        if key == "ExecStart":
+            has_exec_start = True
+        if key in _SYSTEMD_BOOLEANS and value.lower() not in (
+            "true", "false", "yes", "no", "1", "0", "on", "off"
+        ):
+            issues.append((number, "error", f"invalid boolean for '{key}'"))
+        if key == "Restart" and value.lower() not in _SYSTEMD_RESTART:
+            issues.append((number, "error", f"invalid Restart value '{value}'"))
+        if key == "User" and value.lower() == "root":
+            issues.append((number, "warning", "service runs as root"))
+    if section == "Service" and not has_exec_start:
+        issues.append((len(text.splitlines()), "warning", "no ExecStart= in [Service]"))
+    lines = [f"systemd unit check: {len(issues)} issue(s)"]
+    lines.extend(
+        f"Line {number}: [{severity}] {message}"
+        for number, severity, message in issues
+    )
+    return "\n".join(lines) + "\n"
+
+
+_ENV_TOKEN = re.compile(
+    r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+
+def substitute_env(text, env_text=""):
+    """Replace $VAR / ${VAR} from KEY=VALUE lines; return text and unresolved."""
+    values = json.loads(dotenv_to_json(env_text)) if env_text.strip() else {}
+    unresolved = []
+
+    def replace(match):
+        name = match.group(1) or match.group(2)
+        if name in values:
+            return str(values[name])
+        if name not in unresolved:
+            unresolved.append(name)
+        return match.group()
+
+    return _ENV_TOKEN.sub(replace, text), unresolved
+
+
+def explain_crontab(text):
+    """Explain every schedule line of a crontab file."""
+    lines = ["Crontab explanation:"]
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$", line)
+        if match:
+            lines.append(f"Line {number}: [info] environment {match.group(1)}")
+            continue
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            lines.append(f"Line {number}: [error] expected 5 schedule fields and a command")
+            continue
+        schedule = " ".join(parts[:5])
+        command = parts[5]
+        try:
+            explanation = cron_report(schedule).splitlines()[1:]
+        except ValueError as exc:
+            lines.append(f"Line {number}: [error] {exc}")
+            continue
+        lines.append(f"Line {number}: [info] {schedule} -> {command[:120]}")
+        for detail in explanation:
+            lines.append("  " + detail)
+    return "\n".join(lines) + "\n"
+
+
+# ------------------------------------------------------ security helpers
+
+
+def _authorized_key_fingerprint(blob):
+    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", blob):
+        return ""
+    try:
+        raw = base64.b64decode(
+            blob.rstrip("=") + "=" * (-len(blob.rstrip("=")) % 4),
+            validate=True,
+        )
+    except (ValueError, binascii.Error):
+        return ""
+    digest = base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
+    return "SHA256:" + digest.rstrip("=")
+
+
+def audit_authorized_keys(text):
+    """Audit authorized_keys entries without printing the key material."""
+    seen = {}
+    findings = []
+    keys = 0
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(line, comments=False)
+        except ValueError:
+            findings.append((number, "error", "unbalanced quotes"))
+            continue
+        index = next(
+            (i for i, token in enumerate(tokens)
+             if token.startswith(("ssh-", "ecdsa-", "sk-ssh-", "sk-ecdsa-"))),
+            None,
+        )
+        if index is None or index + 1 >= len(tokens):
+            findings.append((number, "error", "not a valid OpenSSH public key line"))
+            continue
+        key_type = tokens[index]
+        blob = tokens[index + 1]
+        options = tokens[:index]
+        comment = " ".join(tokens[index + 2:])
+        fingerprint = _authorized_key_fingerprint(blob)
+        if not fingerprint:
+            findings.append((number, "error", "invalid base64 key blob"))
+            continue
+        keys += 1
+        if fingerprint in seen:
+            findings.append((
+                number, "warning",
+                f"duplicate key {fingerprint} (first on line {seen[fingerprint]})",
+            ))
+        else:
+            seen[fingerprint] = number
+            findings.append((
+                number, "info", f"{key_type} {fingerprint}" + (
+                    f" ({comment})" if comment else ""
+                )
+            ))
+        if key_type in ("ssh-dss", "ssh-rsa"):
+            findings.append((
+                number, "warning", f"weak/legacy key type '{key_type}'"
+            ))
+        for option in options:
+            name = option.split("=", 1)[0].lower()
+            if name in ("command", "from"):
+                findings.append((
+                    number, "info", f"restricted by '{name}' option"
+                ))
+            elif name.startswith("permit-"):
+                findings.append((
+                    number, "warning", f"explicitly permits '{name}'"
+                ))
+    lines = [
+        f"authorized_keys: {keys} key(s), {len(findings)} note(s)"
+    ]
+    lines.extend(
+        f"Line {number}: [{severity}] {message}"
+        for number, severity, message in findings
+    )
+    return "\n".join(lines) + "\n"
+
+
+_PEM_CERTIFICATE = re.compile(
+    r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.DOTALL
+)
+
+
+def check_pem_expiry(text):
+    """Report validity dates and remaining days for PEM certificates."""
+    if not HAS_CRYPTOGRAPHY:
+        raise RuntimeError("cryptography is not installed")
+    from cryptography import x509
+
+    now = datetime.now(timezone.utc)
+    blocks = list(_PEM_CERTIFICATE.finditer(text))
+    if not blocks:
+        raise ValueError("no PEM certificate blocks found")
+    lines = [f"Certificates: {len(blocks)} checked"]
+    for match in blocks:
+        line_number = text.count("\n", 0, match.start()) + 1
+        certificate = x509.load_pem_x509_certificate(match.group().encode("utf-8"))
+        not_before = getattr(certificate, "not_valid_before_utc", None)
+        if not_before is None:
+            not_before = certificate.not_valid_before.replace(tzinfo=timezone.utc)
+        not_after = getattr(certificate, "not_valid_after_utc", None)
+        if not_after is None:
+            not_after = certificate.not_valid_after.replace(tzinfo=timezone.utc)
+        subject = certificate.subject.rfc4514_string()
+        if now < not_before:
+            severity = "warning"
+            note = "not valid yet"
+        elif now >= not_after:
+            severity = "error"
+            note = "expired"
+        elif (not_after - now).days <= 30:
+            severity = "warning"
+            note = f"expires in {(not_after - now).days} day(s)"
+        else:
+            severity = "info"
+            note = f"expires in {(not_after - now).days} day(s)"
+        lines.append(
+            f"Line {line_number}: [{severity}] {subject} — "
+            f"{not_after:%Y-%m-%d} ({note})"
+        )
+    return "\n".join(lines) + "\n"
+
+
+_ENTROPY_CANDIDATE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
+
+
+def shannon_entropy(value):
+    """Shannon entropy in bits per character."""
+    if not value:
+        return 0.0
+    counts = Counter(value)
+    size = len(value)
+    return -sum(
+        (count / size) * math.log2(count / size) for count in counts.values()
+    )
+
+
+def high_entropy_scan(text):
+    """Report high-entropy token candidates with masked previews only."""
+    known = {
+        (item[2], item[3]) for item in _secret_findings(text)
+    }
+    known.update(
+        (match.start(), match.end())
+        for match in _PRIVATE_KEY_BLOCK.finditer(text)
+    )
+    findings = []
+    offset = 0
+    for line_number, line in enumerate(text.splitlines(keepends=True), 1):
+        for match in _ENTROPY_CANDIDATE.finditer(line):
+            start = offset + match.start()
+            end = offset + match.end()
+            token = match.group()
+            if (start, end) in known:
+                continue
+            if _looks_like_placeholder(token):
+                continue
+            before = text[max(0, start - 3):start]
+            after = text[end:end + 1]
+            if "://" in before or after in ("/", ":", "."):
+                continue
+            entropy = shannon_entropy(token)
+            classes = sum((
+                any(ch.islower() for ch in token),
+                any(ch.isupper() for ch in token),
+                any(ch.isdigit() for ch in token),
+                any(ch in "+/=_-" for ch in token),
+            ))
+            if entropy < 4.2 or classes < 2:
+                continue
+            findings.append((
+                line_number, "warning",
+                f"high-entropy string (~{entropy:.1f} bits/char): "
+                f"{_mask_preview(token)}",
+            ))
+        offset += len(line)
+    lines = [f"Entropy scan: {len(findings)} candidate(s)"]
+    lines.extend(
+        f"Line {number}: [{severity}] {message}"
+        for number, severity, message in findings
+    )
+    return "\n".join(lines) + "\n"
+
+
 def _flatten_config(value, prefix="", result=None):
     if result is None:
         result = {}
@@ -4036,8 +5387,175 @@ REGEX_TEMPLATES = [
         r"-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b",
     ),
     ("ISO date", r"\b\d{4}-\d{2}-\d{2}\b"),
+    ("ISO timestamp", r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"),
     ("Number", r"\b\d+(?:\.\d+)?\b"),
+    ("Semver", r"\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b"),
+    ("JWT", r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"),
+    ("Hex colour", r"#[0-9a-fA-F]{6}\b|#[0-9a-fA-F]{3}\b"),
+    ("Log level", r"\b(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|CRITICAL)\b"),
+    ("MAC address", r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b"),
+    ("Quoted string", r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"),
 ]
+
+
+def explain_regex(pattern):
+    """Break a regular expression into (token, explanation) pairs."""
+    ESCAPES = {
+        "d": "digit (0-9)", "D": "non-digit", "w": "word character",
+        "W": "non-word character", "s": "whitespace", "S": "non-whitespace",
+        "b": "word boundary", "B": "not a word boundary",
+        "n": "newline", "r": "carriage return", "t": "tab",
+        "A": "start of text", "Z": "end of text", "z": "end of text",
+        "G": "start of current match",
+    }
+    out = []
+    index = 0
+    literal = []
+    size = len(pattern)
+
+    def flush():
+        if literal:
+            out.append(("".join(literal), "literal text"))
+            literal.clear()
+
+    while index < size:
+        char = pattern[index]
+        if char == "\\" and index + 1 < size:
+            nxt = pattern[index + 1]
+            if nxt.isdigit():
+                flush()
+                out.append((pattern[index:index + 2], f"backreference to group {nxt}"))
+                index += 2
+                continue
+            if nxt == "k" and index + 2 < size and pattern[index + 2] == "<":
+                end = pattern.find(">", index + 3)
+                if end != -1:
+                    flush()
+                    name = pattern[index + 3:end]
+                    out.append(
+                        (pattern[index:end + 1], f"backreference to named group '{name}'")
+                    )
+                    index = end + 1
+                    continue
+            if nxt in ESCAPES:
+                flush()
+                out.append(("\\" + nxt, ESCAPES[nxt]))
+                index += 2
+                continue
+            flush()
+            out.append(("\\" + nxt, f"literal '{nxt}'"))
+            index += 2
+            continue
+        if char == "[":
+            flush()
+            end = index + 1
+            if end < size and pattern[end] == "^":
+                end += 1
+            if end < size and pattern[end] == "]":
+                end += 1
+            while end < size and pattern[end] != "]":
+                if pattern[end] == "\\":
+                    end += 1
+                end += 1
+            body = pattern[index + 1:end]
+            if body.startswith("^"):
+                desc = "any character except: " + body[1:]
+            else:
+                desc = "one of: " + body
+            out.append((pattern[index:min(end + 1, size)], desc))
+            index = end + 1
+            continue
+        if char == "(":
+            flush()
+            if pattern.startswith("(?", index):
+                named = re.match(r"\(\?P?<[^>]+>", pattern[index:])
+                if named:
+                    prefix = named.group()
+                    desc = "named capturing group"
+                elif pattern.startswith(("(?<=", "(?<!"), index):
+                    prefix = pattern[index:index + 4]
+                    desc = (
+                        "positive lookbehind" if prefix == "(?<="
+                        else "negative lookbehind"
+                    )
+                elif pattern.startswith(("(?=", "(?!"), index):
+                    prefix = pattern[index:index + 3]
+                    desc = (
+                        "positive lookahead" if prefix == "(?="
+                        else "negative lookahead"
+                    )
+                else:
+                    close = pattern.find(")", index)
+                    prefix = (
+                        pattern[index:close + 1] if close != -1
+                        else pattern[index:]
+                    )
+                    desc = "inline flags" if re.fullmatch(
+                        r"\(\?[aiLmsux]+\)", prefix
+                    ) else "non-capturing group"
+                out.append((prefix, desc))
+                index += len(prefix)
+            else:
+                out.append(("(", "capturing group starts"))
+                index += 1
+            continue
+        if char == ")":
+            flush()
+            out.append((")", "capturing group ends"))
+            index += 1
+            continue
+        if char in "^$.|?*+":
+            flush()
+            meanings = {
+                "^": "start of line", "$": "end of line",
+                ".": "any character", "|": "alternation (or)",
+                "?": "zero or one (optional)", "*": "zero or more",
+                "+": "one or more",
+            }
+            desc = meanings[char]
+            if char in "?*+" and index + 1 < size and pattern[index + 1] == "?":
+                desc += ", lazy"
+                index += 1
+            elif char in "?*+" and index + 1 < size and pattern[index + 1] == "+":
+                desc += ", possessive"
+                index += 1
+            out.append((char, desc))
+            index += 1
+            continue
+        if char == "{":
+            flush()
+            end = pattern.find("}", index)
+            if end != -1 and re.fullmatch(r"\{\d+(?:,\d*)?\}", pattern[index:end + 1]):
+                out.append((pattern[index:end + 1], "repetition count"))
+                index = end + 1
+                continue
+            literal.append(char)
+            index += 1
+            continue
+        literal.append(char)
+        index += 1
+    flush()
+    return out
+
+
+def regex_match_report(pattern, flags, text, limit=500):
+    """Return (matches, error) for a pattern tested against text."""
+    try:
+        compiled = re.compile(pattern, flags)
+    except re.error as exc:
+        return [], str(exc)
+    matches = []
+    for match in compiled.finditer(text):
+        if len(matches) >= limit:
+            break
+        matches.append({
+            "start": match.start(),
+            "end": match.end(),
+            "text": match.group(),
+            "groups": list(match.groups()),
+            "named": match.groupdict(),
+        })
+    return matches, None
 
 TAB_COLORS = [
     "#4a90e2",  # blue
@@ -4165,31 +5683,125 @@ def system_prefers_dark():
     return False
 
 
-def editor_palette(dark):
-    """Interface and editor colours for the selected theme."""
-    if dark:
-        return {
-            "window": "#161618",
-            "header": "#1f1f23",
-            "base": "#1b1b1f",
-            "text": "#f4f4f5",
-            "muted": "#a1a1aa",
-            "border": "#303036",
-            "accent": "#5b8cff",
-            "current_line": "#23232a",
-            "menu_bg": "#1f1f23",
-        }
-    return {
-        "window": "#f5f5f7",
-        "header": "#ffffff",
-        "base": "#ffffff",
-        "text": "#18181b",
-        "muted": "#71717a",
-        "border": "#e4e4e7",
-        "accent": "#2563eb",
-        "current_line": "#eff4ff",
-        "menu_bg": "#ffffff",
-    }
+COLOR_SCHEMES = (
+    ("slate", "Slate"),
+    ("nord", "Nord"),
+    ("aurora", "Aurora"),
+    ("sand", "Sand"),
+)
+
+SCHEME_PALETTES = {
+    "slate": {
+        "dark": {
+            "window": "#14171f",
+            "header": "#1c202b",
+            "base": "#171b24",
+            "surface": "#222735",
+            "text": "#eef1f7",
+            "muted": "#9aa3b8",
+            "border": "#31384a",
+            "accent": "#6e8eff",
+            "current_line": "#212736",
+            "menu_bg": "#202533",
+        },
+        "light": {
+            "window": "#eef1f7",
+            "header": "#ffffff",
+            "base": "#ffffff",
+            "surface": "#f6f8fc",
+            "text": "#1a2030",
+            "muted": "#68738a",
+            "border": "#dce2ee",
+            "accent": "#3b6ef5",
+            "current_line": "#eef3ff",
+            "menu_bg": "#ffffff",
+        },
+    },
+    "nord": {
+        "dark": {
+            "window": "#1f2430",
+            "header": "#282f3d",
+            "base": "#232936",
+            "surface": "#2e3645",
+            "text": "#eceff4",
+            "muted": "#9aa8bf",
+            "border": "#3c4658",
+            "accent": "#88c0d0",
+            "current_line": "#2b3342",
+            "menu_bg": "#282f3d",
+        },
+        "light": {
+            "window": "#e9eef2",
+            "header": "#ffffff",
+            "base": "#fbfcfd",
+            "surface": "#eef3f6",
+            "text": "#2e3440",
+            "muted": "#67778c",
+            "border": "#d3dce3",
+            "accent": "#5e81ac",
+            "current_line": "#e6eef5",
+            "menu_bg": "#ffffff",
+        },
+    },
+    "aurora": {
+        "dark": {
+            "window": "#171422",
+            "header": "#211c31",
+            "base": "#1a1728",
+            "surface": "#262138",
+            "text": "#f2effa",
+            "muted": "#a79ec2",
+            "border": "#38304f",
+            "accent": "#b07cff",
+            "current_line": "#27223c",
+            "menu_bg": "#241f35",
+        },
+        "light": {
+            "window": "#f2effa",
+            "header": "#ffffff",
+            "base": "#ffffff",
+            "surface": "#f7f4fd",
+            "text": "#221c33",
+            "muted": "#726987",
+            "border": "#e2daf2",
+            "accent": "#7c4de0",
+            "current_line": "#f3edff",
+            "menu_bg": "#ffffff",
+        },
+    },
+    "sand": {
+        "dark": {
+            "window": "#1c1a17",
+            "header": "#24211d",
+            "base": "#1f1c19",
+            "surface": "#2b2722",
+            "text": "#f5f0e8",
+            "muted": "#b3a898",
+            "border": "#3c352d",
+            "accent": "#e0a458",
+            "current_line": "#2a251f",
+            "menu_bg": "#25211d",
+        },
+        "light": {
+            "window": "#f7f3ec",
+            "header": "#fffdf9",
+            "base": "#fffdf9",
+            "surface": "#f3ede3",
+            "text": "#29241e",
+            "muted": "#7d7163",
+            "border": "#e4dbc9",
+            "accent": "#c47a2c",
+            "current_line": "#fbf0e2",
+            "menu_bg": "#fffdf9",
+        },
+    },
+}
+
+
+def editor_palette(dark, scheme="slate"):
+    """Interface and editor colours for the selected theme and colour scheme."""
+    variants = SCHEME_PALETTES.get(scheme, SCHEME_PALETTES["slate"])
+    return dict(variants["dark" if dark else "light"])
 
 
 def markdown_palette(dark):
@@ -4253,7 +5865,7 @@ def blend_color(color1, color2, amount):
 
 
 def app_stylesheet(p, alpha=1.0, compact=False):
-    """Flat modern style for the window and widgets under the current theme.
+    """Layered modern style for the window and widgets under the current theme.
 
     At alpha < 1 only the window itself paints the background (rgba), while
     inner surfaces are transparent so the desktop can show through.
@@ -4261,61 +5873,114 @@ def app_stylesheet(p, alpha=1.0, compact=False):
     opaque = alpha >= 0.999
     window = p["window"] if opaque else "transparent"
     header = p["header"] if opaque else "transparent"
+    surface = p.get("surface", p["header"])
     base = css_color(p["base"], alpha)
     border = css_color(p["border"], alpha)
     soft_border = css_color(blend_color(p["border"], p["window"], 0.45), alpha)
-    hover = css_color(blend_color(p["header"], p["text"], 0.09), alpha)
-    pressed = css_color(blend_color(p["header"], p["text"], 0.16), alpha)
+    accent_border = css_color(blend_color(p["border"], p["accent"], 0.42), alpha)
+    hover = css_color(blend_color(surface, p["text"], 0.08), alpha)
+    pressed = css_color(blend_color(surface, p["text"], 0.15), alpha)
+    field_bg = css_color(blend_color(p["base"], p["accent"], 0.035), alpha)
+    field_hover = css_color(blend_color(p["base"], p["accent"], 0.07), alpha)
+    primary_bg = css_color(blend_color(surface, p["accent"], 0.18), alpha)
+    primary_hover = css_color(blend_color(surface, p["accent"], 0.28), alpha)
     scroll_track = p["window"] if opaque else "transparent"
-    button_padding = "2px 7px" if compact else "4px 10px"
-    button_height = "20px" if compact else "24px"
+    header_grad = (
+        f"qlineargradient(x1:0, y1:0, x2:0, y2:1, "
+        f"stop:0 {css_color(blend_color(header, p['accent'], 0.04), alpha)}, "
+        f"stop:1 {css_color(header, alpha)})"
+        if opaque else "transparent"
+    )
+    menu_grad = (
+        f"qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+        f"stop:0 {css_color(blend_color(p['menu_bg'], p['accent'], 0.05), alpha)}, "
+        f"stop:1 {css_color(p['menu_bg'], alpha)})"
+        if opaque else css_color(p["menu_bg"], alpha)
+    )
+    button_padding = "2px 8px" if compact else "4px 11px"
+    button_height = "20px" if compact else "26px"
     tab_padding = "3px 10px" if compact else "6px 12px"
     tab_height = "18px" if compact else "24px"
     return f"""
-    QMainWindow, QWidget {{ background-color: {window}; color: {p['text']}; }}
+    QMainWindow, QDialog, QWidget {{ background-color: {window}; color: {p['text']}; }}
     QMenuBar {{
-        background-color: {header}; color: {p['text']};
-        border-bottom: 1px solid {soft_border}; padding: 2px 4px;
+        background: {header_grad}; color: {p['text']};
+        border-bottom: 1px solid {soft_border}; padding: 3px 6px;
     }}
-    QMenuBar::item {{ background: transparent; padding: 5px 9px; border-radius: 6px; }}
-    QMenuBar::item:selected {{ background-color: {hover}; color: {p['text']}; }}
+    QMenuBar::item {{
+        background: transparent; padding: 5px 10px; border-radius: 7px;
+        margin: 0 1px;
+    }}
+    QMenuBar::item:selected {{
+        background-color: {hover}; color: {p['accent']};
+    }}
     QMenu {{
-        background-color: {p['menu_bg']}; color: {p['text']};
-        border: 1px solid {soft_border}; border-radius: 10px; padding: 5px;
+        background: {menu_grad}; color: {p['text']};
+        border: 1px solid {accent_border}; border-radius: 11px; padding: 6px;
     }}
-    QMenu::item {{ padding: 6px 16px 6px 12px; border-radius: 6px; }}
+    QMenu::item {{ padding: 6px 18px 6px 12px; border-radius: 7px; margin: 1px 0; }}
     QMenu::item:selected {{ background-color: {p['accent']}; color: #ffffff; }}
-    QMenu::separator {{ height: 1px; background-color: {soft_border}; margin: 4px 8px; }}
+    QMenu::separator {{ height: 1px; background-color: {soft_border}; margin: 5px 8px; }}
     QLabel {{ background: transparent; color: {p['text']}; }}
-    QLineEdit, QComboBox, QSpinBox {{
-        background-color: {base}; color: {p['text']};
-        border: 1px solid {soft_border}; border-radius: 8px;
+    QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QTableView, QTableWidget,
+    QListWidget, QTreeView {{
+        background-color: {field_bg}; color: {p['text']};
+        border: 1px solid {soft_border}; border-radius: 9px;
         padding: 4px 9px; min-height: 22px;
         selection-background-color: {p['accent']}; selection-color: #ffffff;
     }}
-    QLineEdit:hover, QComboBox:hover, QSpinBox:hover {{ border-color: {border}; }}
-    QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {p['accent']}; }}
+    QLineEdit:hover, QPlainTextEdit:hover, QComboBox:hover, QSpinBox:hover {{
+        border-color: {accent_border}; background-color: {field_hover};
+    }}
+    QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus {{
+        border: 1px solid {p['accent']};
+    }}
     QComboBox::drop-down {{ border: none; width: 22px; }}
     QComboBox QAbstractItemView {{
         background-color: {p['menu_bg']}; color: {p['text']};
-        border: 1px solid {soft_border}; border-radius: 8px; padding: 4px;
+        border: 1px solid {accent_border}; border-radius: 9px; padding: 4px;
         selection-background-color: {p['accent']}; selection-color: #ffffff;
         outline: 0;
     }}
-    QCheckBox {{ background: transparent; color: {p['text']}; spacing: 7px; }}
-    QListWidget {{
-        background-color: {base}; color: {p['text']};
-        border: 1px solid {soft_border}; border-radius: 8px; padding: 4px;
+    QHeaderView::section {{
+        background-color: {css_color(surface, alpha)}; color: {p['muted']};
+        border: none; border-bottom: 1px solid {soft_border};
+        padding: 5px 8px; font-weight: 600;
     }}
-    QListWidget::item {{ padding: 4px 6px; border-radius: 5px; }}
-    QListWidget::item:selected {{ background-color: {p['accent']}; color: #ffffff; }}
+    QListWidget::item, QTableWidget::item {{ padding: 4px 6px; border-radius: 5px; }}
+    QListWidget::item:selected, QTableWidget::item:selected {{
+        background-color: {p['accent']}; color: #ffffff;
+    }}
+    QGroupBox {{
+        border: 1px solid {soft_border}; border-radius: 10px;
+        margin-top: 10px; padding: 10px 8px 8px;
+    }}
+    QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 5px; }}
+    QCheckBox, QRadioButton {{
+        background: transparent; color: {p['text']}; spacing: 7px;
+    }}
+    QCheckBox::indicator {{
+        width: 15px; height: 15px; border-radius: 4px;
+        border: 1px solid {border}; background-color: {base};
+    }}
+    QCheckBox::indicator:hover {{ border-color: {p['accent']}; }}
+    QCheckBox::indicator:checked {{
+        background-color: {p['accent']}; border-color: {p['accent']};
+    }}
     QPushButton, QToolButton {{
         background-color: transparent; color: {p['text']};
-        border: 1px solid transparent; border-radius: 8px;
+        border: 1px solid transparent; border-radius: 9px;
         padding: {button_padding}; min-height: {button_height};
     }}
     QPushButton:hover, QToolButton:hover {{ background-color: {hover}; }}
     QPushButton:pressed, QToolButton:pressed {{ background-color: {pressed}; }}
+    QToolButton#PrimaryAction, QPushButton#PrimaryAction {{
+        background-color: {primary_bg}; color: {p['accent']};
+        border: 1px solid {accent_border}; font-weight: 600;
+    }}
+    QToolButton#PrimaryAction:hover, QPushButton#PrimaryAction:hover {{
+        background-color: {primary_hover};
+    }}
     QPushButton:checked, QToolButton:checked {{
         background-color: {p['accent']}; color: #ffffff; border-color: {p['accent']};
     }}
@@ -4325,10 +5990,14 @@ def app_stylesheet(p, alpha=1.0, compact=False):
         margin: 0; min-width: 0; min-height: 0;
     }}
     QWidget#TopPanel {{
-        background-color: {header}; border-bottom: 1px solid {soft_border};
+        background: {header_grad}; border-bottom: 1px solid {soft_border};
     }}
     QWidget#SearchPanel {{
-        background-color: {header}; border-bottom: 1px solid {soft_border};
+        background: {header_grad}; border-bottom: 1px solid {soft_border};
+    }}
+    QWidget#ExplorerPanel {{
+        background-color: {css_color(surface, alpha) if opaque else 'transparent'};
+        border-right: 1px solid {soft_border};
     }}
     QTabWidget::pane {{ border: none; background: transparent; }}
     QTabBar {{ background: transparent; }}
@@ -4342,17 +6011,17 @@ def app_stylesheet(p, alpha=1.0, compact=False):
     QSplitter::handle:vertical {{ height: 3px; }}
     QSplitter::handle:hover {{ background-color: {p['accent']}; }}
     QTextBrowser {{
-        background-color: {base}; color: {p['text']};
-        border: 1px solid {soft_border}; border-radius: 8px; padding: 4px;
+        background-color: {field_bg}; color: {p['text']};
+        border: 1px solid {soft_border}; border-radius: 9px; padding: 4px;
     }}
     QStatusBar {{
-        background-color: {header}; color: {p['muted']};
+        background: {header_grad}; color: {p['muted']};
         border-top: 1px solid {soft_border};
     }}
     QStatusBar::item {{ border: none; }}
     QStatusBar QLabel {{ color: {p['muted']}; }}
     QScrollBar:vertical {{
-        background-color: {scroll_track}; width: 10px; margin: 2px 1px 2px 0;
+        background-color: {scroll_track}; width: 9px; margin: 2px 1px 2px 0;
     }}
     QScrollBar::handle:vertical {{
         background-color: {border}; border-radius: 4px; min-height: 28px;
@@ -4360,7 +6029,7 @@ def app_stylesheet(p, alpha=1.0, compact=False):
     QScrollBar::handle:vertical:hover {{ background-color: {p['accent']}; }}
     QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
     QScrollBar:horizontal {{
-        background-color: {scroll_track}; height: 10px; margin: 0 2px 1px 2px;
+        background-color: {scroll_track}; height: 9px; margin: 0 2px 1px 2px;
     }}
     QScrollBar::handle:horizontal {{
         background-color: {border}; border-radius: 4px; min-width: 28px;
@@ -4370,7 +6039,7 @@ def app_stylesheet(p, alpha=1.0, compact=False):
     QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
     QToolTip {{
         background-color: {p['menu_bg']}; color: {p['text']};
-        border: 1px solid {soft_border}; border-radius: 8px; padding: 5px 8px;
+        border: 1px solid {accent_border}; border-radius: 9px; padding: 6px 9px;
     }}
     """
 
@@ -4394,9 +6063,9 @@ def contrast_color(color):
     return QColor("#111111") if luminance > 150 else QColor("#ffffff")
 
 
-def build_palette(dark, accent=None):
+def build_palette(dark, accent=None, scheme="slate"):
     """Application palette so system widgets match the theme too."""
-    colors = editor_palette(dark)
+    colors = editor_palette(dark, scheme)
     if accent and QColor(accent).isValid():
         colors["accent"] = accent
     palette = QPalette()
@@ -4999,6 +6668,34 @@ class CodeEditor(QPlainTextEdit):
         self._issue_selections = []
         self.highlight_current_line()
 
+    def marked_issue_positions(self):
+        """Sorted document positions of lint and report findings."""
+        positions = set()
+        for selection in self._lint_selections:
+            positions.add(selection.cursor.position())
+        for selection in self._issue_selections:
+            positions.add(selection.cursor.position())
+        return sorted(positions)
+
+    def goto_marked_issue(self, forward=True):
+        """Move the cursor to the next or previous highlighted problem."""
+        positions = self.marked_issue_positions()
+        if not positions:
+            return None
+        current = self.textCursor().position()
+        if forward:
+            target = next((pos for pos in positions if pos > current), positions[0])
+        else:
+            target = next(
+                (pos for pos in reversed(positions) if pos < current), positions[-1]
+            )
+        cursor = self.textCursor()
+        cursor.setPosition(target)
+        self.setTextCursor(cursor)
+        self.ensureCursorVisible()
+        self.highlight_current_line()
+        return target
+
     def apply_font(self, font):
         self.setFont(font)
         self.line_number_area.setFont(font)
@@ -5242,8 +6939,18 @@ class ColorTabBar(QTabBar):
             body = rect.adjusted(2, 3, -2, -1)
             painter.setPen(Qt.PenStyle.NoPen)
             if fill is not None:
-                painter.setBrush(fill)
-                painter.drawRoundedRect(body, 9, 9)
+                top = blend_color(
+                    fill.name(QColor.NameFormat.HexRgb),
+                    "#ffffff" if selected else "#000000",
+                    0.08 if selected else 0.04,
+                )
+                gradient = QLinearGradient(
+                    body.topLeft(), body.bottomLeft()
+                )
+                gradient.setColorAt(0.0, QColor(top))
+                gradient.setColorAt(1.0, fill)
+                painter.setBrush(gradient)
+                painter.drawRoundedRect(body, 10, 10)
             else:
                 painter.setBrush(Qt.BrushStyle.NoBrush)
 
@@ -5253,18 +6960,17 @@ class ColorTabBar(QTabBar):
                     outline.setAlpha(110)
                     painter.setPen(QPen(outline, 1))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
-                    painter.drawRoundedRect(body.adjusted(0, 0, -1, -1), 9, 9)
+                    painter.drawRoundedRect(body.adjusted(0, 0, -1, -1), 10, 10)
                     painter.setPen(Qt.PenStyle.NoPen)
-                else:
-                    # Accent underline marks the active empty tab.
-                    indicator = QRect(
-                        body.left() + 9,
-                        body.bottom() - 3,
-                        max(12, body.width() - 18),
-                        3,
-                    )
-                    painter.setBrush(accent)
-                    painter.drawRoundedRect(indicator, 1.5, 1.5)
+                # Accent pill at the top of the active tab.
+                indicator = QRect(
+                    body.left() + 10,
+                    body.top() + 1,
+                    max(14, body.width() - 20),
+                    3,
+                )
+                painter.setBrush(accent)
+                painter.drawRoundedRect(indicator, 1.5, 1.5)
 
             painter.setPen(text_color)
             font = self.font()
@@ -5777,6 +7483,316 @@ class IptablesRuleDialog(QDialog):
         self.accept()
 
 
+# Reusable parameterless text transforms for macros.
+TEXT_TOOL_REGISTRY = {
+    "sort_asc": ("Sort lines A→Z", lambda text: sort_lines(text, False)),
+    "sort_desc": ("Sort lines Z→A", lambda text: sort_lines(text, True)),
+    "dedupe": ("Remove duplicate lines", dedupe_lines),
+    "remove_empty": ("Remove empty lines", remove_empty_lines),
+    "trim": ("Trim trailing spaces", trim_trailing_spaces),
+    "tabs_to_spaces": ("Tabs to spaces", tabs_to_spaces),
+    "reverse": ("Reverse lines", reverse_lines),
+    "sort_unique_asc": (
+        "Sort and dedupe A→Z", lambda text: sort_unique_lines(text, False)
+    ),
+    "sort_unique_desc": (
+        "Sort and dedupe Z→A", lambda text: sort_unique_lines(text, True)
+    ),
+    "shuffle": ("Shuffle lines", shuffle_lines),
+    "collapse": ("Collapse blank lines", collapse_blank_lines),
+    "strip_ansi": ("Strip ANSI colours", strip_ansi),
+    "quote_lines": ("Quote lines", quote_lines),
+    "uppercase": ("UPPERCASE", lambda text: text.upper()),
+    "lowercase": ("lowercase", lambda text: text.lower()),
+    "format_json": (
+        "Format JSON",
+        lambda text: json.dumps(
+            json.loads(text), indent=2, ensure_ascii=False
+        ),
+    ),
+    "minify_json": ("Minify JSON", minify_json_text),
+    "json_to_yaml": ("JSON → YAML", json_to_yaml),
+    "yaml_to_json": ("YAML → JSON", yaml_to_json),
+    "format_xml": ("Format XML", format_xml_text),
+    "minify_xml": ("Minify XML", minify_xml_text),
+    "csv_to_json": ("CSV → JSON", csv_to_json),
+    "csv_to_markdown": ("CSV → Markdown", csv_to_markdown),
+    "jsonl_to_json": ("JSON Lines → JSON", jsonl_to_json),
+    "json_to_jsonl": ("JSON → JSON Lines", json_to_jsonl),
+    "dotenv_to_json": (".env → JSON", dotenv_to_json),
+    "json_to_dotenv": ("JSON → .env", json_to_dotenv),
+    "yaml_to_dotenv": ("YAML → .env", yaml_to_dotenv),
+    "dotenv_to_yaml": (".env → YAML", dotenv_to_yaml),
+    "mask_secrets": ("Mask secrets", mask_secrets_text),
+    "mask_logs": ("Mask logs", mask_logs),
+    "shell_quote": ("Shell quote", shell_quote),
+    "shell_unquote": ("Shell unquote", shell_unquote),
+    "flatten_json": ("JSON flatten", flatten_json),
+    "unflatten_json": ("JSON unflatten", unflatten_json),
+}
+
+
+class RegexAssistantDialog(QDialog):
+    """Interactive regex tester with match highlighting and token explanations."""
+
+    def __init__(self, parent, pattern="", sample=""):
+        super().__init__(parent)
+        self.setWindowTitle(tr('Regex assistant'))
+        self.resize(920, 620)
+        self.matches = []
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel(tr('Pattern:')))
+        self.pattern_input = QLineEdit(pattern)
+        self.pattern_input.setPlaceholderText(r"e.g. (?P<level>ERROR|WARN):\s+(.+)")
+        self.pattern_input.textChanged.connect(self.update_results)
+        top.addWidget(self.pattern_input, 1)
+        self.checks = {}
+        for key, label, tip in (
+            ("i", "i", tr('Ignore case')),
+            ("m", "m", tr('Multiline (^ and $ per line)')),
+            ("s", "s", tr('Dot matches newline')),
+            ("x", "x", tr('Verbose (ignore whitespace)')),
+        ):
+            box = QCheckBox(label)
+            box.setToolTip(tip)
+            box.toggled.connect(self.update_results)
+            self.checks[key] = box
+            top.addWidget(box)
+        layout.addLayout(top)
+
+        self.error_label = QLabel("")
+        self.error_label.setStyleSheet("color: #c0392b;")
+        self.error_label.setWordWrap(True)
+        layout.addWidget(self.error_label)
+
+        body = QSplitter(Qt.Orientation.Horizontal)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        row = QHBoxLayout()
+        row.addWidget(QLabel(tr('Test text:')))
+        row.addStretch(1)
+        load_button = QPushButton(tr('Load active tab'))
+        load_button.clicked.connect(self.load_active_tab)
+        row.addWidget(load_button)
+        left_layout.addLayout(row)
+        self.sample_input = QPlainTextEdit(sample)
+        self.sample_input.setPlaceholderText(tr('Paste text to test the pattern'))
+        self.sample_input.textChanged.connect(self.update_results)
+        left_layout.addWidget(self.sample_input, 1)
+
+        repl_row = QHBoxLayout()
+        repl_row.addWidget(QLabel(tr('Replace with:')))
+        self.replace_input = QLineEdit()
+        self.replace_input.setPlaceholderText(r"e.g. \1 -> \2")
+        self.replace_input.textChanged.connect(self.update_results)
+        repl_row.addWidget(self.replace_input, 1)
+        left_layout.addLayout(repl_row)
+        left_layout.addWidget(QLabel(tr('Replacement preview:')))
+        self.preview_output = QPlainTextEdit()
+        self.preview_output.setReadOnly(True)
+        left_layout.addWidget(self.preview_output, 1)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        self.status_label = QLabel("")
+        right_layout.addWidget(self.status_label)
+
+        right_split = QSplitter(Qt.Orientation.Vertical)
+        self.matches_list = QListWidget()
+        self.matches_list.currentRowChanged.connect(self.show_match_details)
+        right_split.addWidget(self.matches_list)
+
+        bottom_tabs = QTabWidget()
+        groups_page = QWidget()
+        groups_layout = QVBoxLayout(groups_page)
+        groups_layout.setContentsMargins(0, 0, 0, 0)
+        self.groups_table = QTableWidget(0, 3)
+        self.groups_table.setHorizontalHeaderLabels(
+            [tr('Group'), tr('Value'), tr('Span')]
+        )
+        self.groups_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.groups_table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Stretch
+        )
+        self.groups_table.horizontalHeader().setSectionResizeMode(
+            2, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.groups_table.verticalHeader().setVisible(False)
+        groups_layout.addWidget(self.groups_table)
+        bottom_tabs.addTab(groups_page, tr('Groups'))
+
+        explain_page = QWidget()
+        explain_layout = QVBoxLayout(explain_page)
+        explain_layout.setContentsMargins(0, 0, 0, 0)
+        self.explain_table = QTableWidget(0, 2)
+        self.explain_table.setHorizontalHeaderLabels([tr('Token'), tr('Meaning')])
+        self.explain_table.horizontalHeader().setSectionResizeMode(
+            0, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.explain_table.horizontalHeader().setSectionResizeMode(
+            1, QHeaderView.ResizeMode.Stretch
+        )
+        self.explain_table.verticalHeader().setVisible(False)
+        explain_layout.addWidget(self.explain_table)
+        bottom_tabs.addTab(explain_page, tr('Explanation'))
+
+        templates_page = QWidget()
+        templates_layout = QVBoxLayout(templates_page)
+        templates_layout.setContentsMargins(0, 0, 0, 0)
+        self.templates_list = QListWidget()
+        for label, template in REGEX_TEMPLATES:
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, template)
+            self.templates_list.addItem(item)
+        self.templates_list.itemClicked.connect(self.apply_template)
+        templates_layout.addWidget(self.templates_list)
+        bottom_tabs.addTab(templates_page, tr('Templates'))
+        right_split.addWidget(bottom_tabs)
+        right_layout.addWidget(right_split, 1)
+
+        body.addWidget(left)
+        body.addWidget(right)
+        body.setStretchFactor(0, 3)
+        body.setStretchFactor(1, 2)
+        layout.addWidget(body, 1)
+
+        buttons = QDialogButtonBox()
+        use_button = buttons.addButton(
+            tr('Use in search'), QDialogButtonBox.ButtonRole.ActionRole
+        )
+        use_button.clicked.connect(self.use_in_search)
+        copy_button = buttons.addButton(
+            tr('Copy pattern'), QDialogButtonBox.ButtonRole.ActionRole
+        )
+        copy_button.clicked.connect(
+            lambda: QApplication.clipboard().setText(self.pattern_input.text())
+        )
+        close_button = buttons.addButton(QDialogButtonBox.StandardButton.Close)
+        close_button.clicked.connect(self.reject)
+        layout.addWidget(buttons)
+        self.update_results()
+
+    def flags(self):
+        value = 0
+        for key, bit in (
+            ("i", re.IGNORECASE),
+            ("m", re.MULTILINE),
+            ("s", re.DOTALL),
+            ("x", re.VERBOSE),
+        ):
+            if self.checks[key].isChecked():
+                value |= bit
+        return value
+
+    def load_active_tab(self):
+        parent = self.parent()
+        editor = parent.current_editor() if parent is not None else None
+        if editor is not None:
+            self.sample_input.setPlainText(editor.toPlainText())
+
+    def apply_template(self, item):
+        self.pattern_input.setText(item.data(Qt.ItemDataRole.UserRole))
+
+    def use_in_search(self):
+        parent = self.parent()
+        if parent is not None and self.pattern_input.text():
+            parent.apply_regex_template(self.pattern_input.text())
+            self.accept()
+
+    def update_results(self):
+        pattern = self.pattern_input.text()
+        text = self.sample_input.toPlainText()
+        self.matches, error = regex_match_report(pattern, self.flags(), text)
+        self.error_label.setText(error or "")
+        self.status_label.setText(
+            trf('{count} match(es)', count=len(self.matches))
+            if error is None else tr('Invalid pattern')
+        )
+        self.highlight_matches(text)
+        self.matches_list.clear()
+        for index, match in enumerate(self.matches[:500], 1):
+            preview = match["text"].replace("\n", "↵")[:80]
+            self.matches_list.addItem(
+                f"{index}. [{match['start']}–{match['end']}] {preview}"
+            )
+        self.show_match_details(
+            self.matches_list.currentRow() if self.matches else -1
+        )
+        self.update_preview(pattern, text)
+        self.update_explanation(pattern)
+
+    def highlight_matches(self, text):
+        fmt = QTextCharFormat()
+        fmt.setBackground(
+            qcolor_with_alpha(
+                self.palette().color(QPalette.ColorRole.Highlight), 0.35
+            )
+        )
+        selections = []
+        for match in self.matches:
+            extra = QTextEdit.ExtraSelection()
+            extra.format = fmt
+            extra.cursor = self.sample_input.textCursor()
+            extra.cursor.setPosition(
+                match["start"], QTextCursor.MoveMode.MoveAnchor
+            )
+            extra.cursor.setPosition(
+                match["end"], QTextCursor.MoveMode.KeepAnchor
+            )
+            selections.append(extra)
+        self.sample_input.setExtraSelections(selections)
+
+    def show_match_details(self, row):
+        self.groups_table.setRowCount(0)
+        if row < 0 or row >= len(self.matches):
+            return
+        match = self.matches[row]
+        groups = [("0", match["text"], (match["start"], match["end"]))]
+        for index, value in enumerate(match["groups"], 1):
+            groups.append((str(index), value or "", ("", "")))
+        for name, value in match["named"].items():
+            groups.append((name, value or "", ("", "")))
+        self.groups_table.setRowCount(len(groups))
+        for index, (label, value, span) in enumerate(groups):
+            self.groups_table.setItem(index, 0, QTableWidgetItem(label))
+            self.groups_table.setItem(
+                index, 1, QTableWidgetItem(value.replace("\n", "↵")[:160])
+            )
+            span_text = (
+                f"{span[0]}–{span[1]}" if span[0] != "" else ""
+            )
+            self.groups_table.setItem(index, 2, QTableWidgetItem(span_text))
+
+    def update_preview(self, pattern, text):
+        replacement = self.replace_input.text()
+        if not pattern or not replacement or self.error_label.text():
+            self.preview_output.setPlainText(text)
+            return
+        try:
+            result = re.sub(pattern, replacement, text, flags=self.flags())
+        except re.error as exc:
+            self.preview_output.setPlainText(str(exc))
+            return
+        self.preview_output.setPlainText(result)
+
+    def update_explanation(self, pattern):
+        tokens = explain_regex(pattern)
+        self.explain_table.setRowCount(len(tokens))
+        for row, (token, meaning) in enumerate(tokens):
+            self.explain_table.setItem(
+                row, 0, QTableWidgetItem(token[:80])
+            )
+            self.explain_table.setItem(row, 1, QTableWidgetItem(meaning))
+
+
 class DevopsNotepad(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -5799,6 +7815,10 @@ class DevopsNotepad(QMainWindow):
         self.explorer_visible = True
         self.explorer_path = str(Path.cwd())
         self._explorer_width = 260
+        self.insert_generated = True
+        self.password_settings = {}
+        self.favorite_tools = []
+        self._tool_actions = {}
         # Yellow highlighting of lines that differ between the split panes.
         self.split_diff = False
         self._syncing_scroll = False
@@ -5865,6 +7885,9 @@ class DevopsNotepad(QMainWindow):
 
         state = self.load_state()
         self.theme = state.get("theme", "system")
+        self.color_scheme = str(state.get("color_scheme", "slate") or "slate")
+        if self.color_scheme not in dict(COLOR_SCHEMES):
+            self.color_scheme = "slate"
         try:
             self.font_size = int(state.get("font_size", 12))
         except (TypeError, ValueError):
@@ -5906,6 +7929,33 @@ class DevopsNotepad(QMainWindow):
         except (TypeError, ValueError):
             self.backup_retention_days = 30
         self.backup_retention_days = self._clamp(self.backup_retention_days, 1, 3650)
+        self.insert_generated = bool(state.get("insert_generated", True))
+        saved_pw = state.get("password_settings", {})
+        self.password_settings = saved_pw if isinstance(saved_pw, dict) else {}
+        saved_favorites = state.get("favorite_tools", [])
+        self.favorite_tools = (
+            [str(item) for item in saved_favorites]
+            if isinstance(saved_favorites, list) else []
+        )
+        saved_params = state.get("tool_params", {})
+        self.tool_params = saved_params if isinstance(saved_params, dict) else {}
+        saved_history = state.get("tool_history", [])
+        self.tool_history = [
+            str(item) for item in saved_history if isinstance(item, str)
+        ][:15]
+        saved_macros = state.get("macros", {})
+        self.macros = {
+            str(name): [str(step) for step in steps if isinstance(step, str)]
+            for name, steps in saved_macros.items()
+            if isinstance(name, str) and isinstance(steps, list)
+        } if isinstance(saved_macros, dict) else {}
+        self._recording_macro = None
+        self._recording_steps = []
+        self.last_tool = state.get("last_tool") if isinstance(
+            state.get("last_tool"), str
+        ) else None
+        self._last_report_text = ""
+        self._tool_actions = {}
         self._title_edit_note = None
         if self.font_family:
             self.editor_font.setFamily(self.font_family)
@@ -6037,6 +8087,9 @@ class DevopsNotepad(QMainWindow):
             "backup_enabled": True,
             "backup_interval_min": 10,
             "backup_retention_days": 30,
+            "insert_generated": True,
+            "password_settings": {},
+            "favorite_tools": [],
             "width": 900,
             "height": 620,
             "x": None,
@@ -6355,6 +8408,7 @@ class DevopsNotepad(QMainWindow):
                     else None
                 ),
                 "theme": self.theme,
+                "color_scheme": self.color_scheme,
                 "language": self.language,
                 "font_size": self.font_size,
                 "font_family": self.font_family,
@@ -6366,6 +8420,13 @@ class DevopsNotepad(QMainWindow):
                 "backup_enabled": bool(self.backup_enabled),
                 "backup_interval_min": int(self.backup_interval_min),
                 "backup_retention_days": int(self.backup_retention_days),
+                "insert_generated": bool(self.insert_generated),
+                "password_settings": dict(self.password_settings),
+                "favorite_tools": list(self.favorite_tools),
+                "tool_params": dict(self.tool_params),
+                "tool_history": list(self.tool_history[:15]),
+                "last_tool": self.last_tool,
+                "macros": {name: list(steps) for name, steps in self.macros.items()},
                 "recent_files": list(self.recent_files[:10]),
                 "search_history": list(self.search_history[:15]),
                 "width": geometry.width(),
@@ -6420,7 +8481,10 @@ class DevopsNotepad(QMainWindow):
             painter = QPainter(self)
             painter.fillRect(
                 self.rect(),
-                qcolor_with_alpha(editor_palette(self.dark)["window"], alpha),
+                qcolor_with_alpha(
+                    editor_palette(self.dark, self.color_scheme)["window"],
+                    alpha,
+                ),
             )
             painter.end()
         super().paintEvent(event)
@@ -6714,7 +8778,13 @@ class DevopsNotepad(QMainWindow):
             self.find_action,
             self.detect_action,
         ):
-            row1.addWidget(self._tool_button(action, shrinkable=True))
+            row1.addWidget(
+                self._tool_button(
+                    action,
+                    shrinkable=True,
+                    primary=action in (self.new_action, self.save_action),
+                )
+            )
         row1.addWidget(self.md_button)
         row1.addWidget(self._tool_button(self.preview_action, shrinkable=True))
         row1.addStretch(1)
@@ -7253,10 +9323,12 @@ class DevopsNotepad(QMainWindow):
         return action
 
     @staticmethod
-    def _tool_button(action, shrinkable=False):
+    def _tool_button(action, shrinkable=False, primary=False):
         button = QToolButton()
         button.setDefaultAction(action)
         button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        if primary:
+            button.setObjectName("PrimaryAction")
         if shrinkable:
             button.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
             button.setMinimumWidth(30)
@@ -7376,8 +9448,34 @@ class DevopsNotepad(QMainWindow):
         comment_action.setShortcut(QKeySequence("Ctrl+/"))
         comment_action.triggered.connect(self.on_toggle_comment)
         edit_menu.addAction(comment_action)
+        edit_menu.addSeparator()
+        next_issue_action = QAction(tr('Next highlighted issue'), self)
+        next_issue_action.setShortcut(QKeySequence("F8"))
+        next_issue_action.triggered.connect(lambda: self.on_next_issue(1))
+        edit_menu.addAction(next_issue_action)
+        prev_issue_action = QAction(tr('Previous highlighted issue'), self)
+        prev_issue_action.setShortcut(QKeySequence("Shift+F8"))
+        prev_issue_action.triggered.connect(lambda: self.on_next_issue(-1))
+        edit_menu.addAction(prev_issue_action)
 
         tools_menu = menu_bar.addMenu(tr('Tools'))
+        self.favorites_menu = tools_menu.addMenu(tr('Favorites'))
+        self.favorites_menu.aboutToShow.connect(self.populate_favorites_menu)
+        repeat_action = QAction(tr('Repeat last tool'), self)
+        repeat_action.setObjectName("__repeat__")
+        repeat_action.setShortcut(QKeySequence("Ctrl+Shift+R"))
+        repeat_action.setToolTip(tr('Re-run the last tool (Ctrl+Shift+R)'))
+        repeat_action.triggered.connect(self.on_repeat_last_tool)
+        tools_menu.addAction(repeat_action)
+        self.last_report_menu = tools_menu.addMenu(tr('Last report'))
+        self.last_report_menu.aboutToShow.connect(self.populate_last_report_menu)
+        self.macros_menu = tools_menu.addMenu(tr('Macros'))
+        self.macros_menu.aboutToShow.connect(self.populate_macros_menu)
+        regex_assistant_action = QAction(tr('Regex assistant…'), self)
+        regex_assistant_action.setShortcut(QKeySequence("Ctrl+Shift+G"))
+        regex_assistant_action.triggered.connect(self.on_regex_assistant)
+        tools_menu.addAction(regex_assistant_action)
+        tools_menu.addSeparator()
 
         text_menu = tools_menu.addMenu(tr('Text'))
         sort_asc_action = QAction(tr('Sort lines A→Z'), self)
@@ -7437,6 +9535,12 @@ class DevopsNotepad(QMainWindow):
         quote_lines_action = QAction(tr('Quote lines'), self)
         quote_lines_action.triggered.connect(self.on_quote_lines)
         text_menu.addAction(quote_lines_action)
+        sort_field_action = QAction(tr('Sort lines by field…'), self)
+        sort_field_action.triggered.connect(self.on_sort_lines_by_field)
+        text_menu.addAction(sort_field_action)
+        wrap_lines_action = QAction(tr('Wrap lines…'), self)
+        wrap_lines_action.triggered.connect(self.on_wrap_lines)
+        text_menu.addAction(wrap_lines_action)
         text_menu.addSeparator()
         for kind, label in (
             ("upper", 'UPPERCASE'),
@@ -7529,6 +9633,18 @@ class DevopsNotepad(QMainWindow):
         json_query_action = QAction(tr('JSON → query string'), self)
         json_query_action.triggered.connect(self.on_json_to_query)
         convert_menu.addAction(json_query_action)
+        json_csv_action = QAction(tr('JSON → CSV'), self)
+        json_csv_action.triggered.connect(self.on_json_to_csv)
+        convert_menu.addAction(json_csv_action)
+        csv_sql_action = QAction(tr('CSV → SQL…'), self)
+        csv_sql_action.triggered.connect(self.on_csv_to_sql)
+        convert_menu.addAction(csv_sql_action)
+        yaml_dotenv_action = QAction(tr('YAML → .env'), self)
+        yaml_dotenv_action.triggered.connect(self.on_yaml_to_dotenv)
+        convert_menu.addAction(yaml_dotenv_action)
+        dotenv_yaml_action = QAction(tr('.env → YAML'), self)
+        dotenv_yaml_action.triggered.connect(self.on_dotenv_to_yaml)
+        convert_menu.addAction(dotenv_yaml_action)
 
         data_menu = tools_menu.addMenu(tr('Data'))
         format_json_action = QAction(tr('Format JSON'), self)
@@ -7547,6 +9663,9 @@ class DevopsNotepad(QMainWindow):
         kube_name_action = QAction(tr('Validate Kubernetes name'), self)
         kube_name_action.triggered.connect(self.on_validate_kubernetes_name)
         data_menu.addAction(kube_name_action)
+        kube_names_action = QAction(tr('Validate Kubernetes names'), self)
+        kube_names_action.triggered.connect(self.on_validate_k8s_names)
+        data_menu.addAction(kube_names_action)
         data_menu.addSeparator()
         minify_json_action = QAction(tr('Minify JSON'), self)
         minify_json_action.triggered.connect(self.on_minify_json)
@@ -7563,6 +9682,26 @@ class DevopsNotepad(QMainWindow):
         emails_action = QAction(tr('Extract e-mail addresses'), self)
         emails_action.triggered.connect(self.on_extract_emails)
         data_menu.addAction(emails_action)
+        paths_action = QAction(tr('Extract file paths'), self)
+        paths_action.triggered.connect(self.on_extract_paths)
+        data_menu.addAction(paths_action)
+        images_action = QAction(tr('Extract container images'), self)
+        images_action.triggered.connect(self.on_extract_image_refs)
+        data_menu.addAction(images_action)
+        data_menu.addSeparator()
+        for label, handler in (
+            ('JSON path extract…', self.on_json_path_extract),
+            ('JSON flatten…', self.on_json_flatten),
+            ('JSON unflatten…', self.on_json_unflatten),
+            ('JSON → TypeScript…', self.on_json_to_typescript),
+            ('JSON → Go struct…', self.on_json_to_go_struct),
+            ('JSON → JSON Schema…', self.on_json_to_schema),
+            ('JSON diff with clipboard', self.on_json_deep_diff),
+            ('Check /etc/hosts', self.on_check_hosts_file),
+        ):
+            action = QAction(tr(label), self)
+            action.triggered.connect(handler)
+            data_menu.addAction(action)
 
         cicd_menu = tools_menu.addMenu(tr('CI / CD'))
         dockerfile_action = QAction(tr('Dockerfile lint'), self)
@@ -7574,6 +9713,9 @@ class DevopsNotepad(QMainWindow):
         ci_summary_action = QAction(tr('CI pipeline summary'), self)
         ci_summary_action.triggered.connect(self.on_ci_summary)
         cicd_menu.addAction(ci_summary_action)
+        ci_lint_action = QAction(tr('CI YAML lint'), self)
+        ci_lint_action.triggered.connect(self.on_lint_ci_yaml)
+        cicd_menu.addAction(ci_lint_action)
         cicd_menu.addSeparator()
         github_actions_generate = QAction(
             tr('Generate GitHub Actions…'), self
@@ -7602,6 +9744,16 @@ class DevopsNotepad(QMainWindow):
         mask_secrets_action = QAction(tr('Mask secrets'), self)
         mask_secrets_action.triggered.connect(self.on_mask_secrets)
         config_menu.addAction(mask_secrets_action)
+        dotenv_secret_action = QAction(
+            tr('.env → Kubernetes Secret…'), self
+        )
+        dotenv_secret_action.triggered.connect(self.on_dotenv_to_k8s_secret)
+        config_menu.addAction(dotenv_secret_action)
+        secret_dotenv_action = QAction(
+            tr('Kubernetes Secret → .env'), self
+        )
+        secret_dotenv_action.triggered.connect(self.on_k8s_secret_to_dotenv)
+        config_menu.addAction(secret_dotenv_action)
         config_menu.addSeparator()
         config_diff_action = QAction(
             tr('Config keys: compare with clipboard'), self
@@ -7610,6 +9762,14 @@ class DevopsNotepad(QMainWindow):
             self.on_config_keys_with_clipboard
         )
         config_menu.addAction(config_diff_action)
+        config_menu.addSeparator()
+        for label, handler in (
+            ('SSH authorized_keys audit', self.on_authorized_keys_audit),
+            ('High-entropy scan', self.on_high_entropy_scan),
+        ):
+            action = QAction(tr(label), self)
+            action.triggered.connect(handler)
+            config_menu.addAction(action)
 
         network_menu = tools_menu.addMenu(tr('Network'))
         ip_calculator_action = QAction(tr('IP / CIDR calculator…'), self)
@@ -7671,6 +9831,18 @@ class DevopsNotepad(QMainWindow):
         curl_code_action = QAction(tr('curl → code…'), self)
         curl_code_action.triggered.connect(self.on_curl_to_code)
         logs_menu.addAction(curl_code_action)
+        mask_logs_action = QAction(tr('Mask logs'), self)
+        mask_logs_action.triggered.connect(self.on_mask_logs)
+        logs_menu.addAction(mask_logs_action)
+        logs_menu.addSeparator()
+        for label, handler in (
+            ('Parse HTTP response', self.on_parse_http_response),
+            ('Access log → CSV', self.on_access_log_to_csv),
+            ('Parse User-Agent', self.on_parse_user_agent),
+        ):
+            action = QAction(tr(label), self)
+            action.triggered.connect(handler)
+            logs_menu.addAction(action)
 
         generate_menu = tools_menu.addMenu(tr('Generate'))
         insert_uuid_action = QAction(tr('Insert UUID v4'), self)
@@ -7725,6 +9897,9 @@ class DevopsNotepad(QMainWindow):
         certificate_action = QAction(tr('Certificate info'), self)
         certificate_action.triggered.connect(self.on_certificate_info)
         hash_menu.addAction(certificate_action)
+        pem_expiry_action = QAction(tr('Check PEM certificate expiry'), self)
+        pem_expiry_action.triggered.connect(self.on_check_pem_expiry)
+        hash_menu.addAction(pem_expiry_action)
         hash_menu.addSeparator()
         for algorithm, label in (
             ("sha1", "HMAC-SHA1"),
@@ -7746,6 +9921,17 @@ class DevopsNotepad(QMainWindow):
         cron_action = QAction(tr('Cron expression…'), self)
         cron_action.triggered.connect(self.on_cron_expression)
         linux_menu.addAction(cron_action)
+        linux_menu.addSeparator()
+        for label, handler in (
+            ('Shell quote', self.on_shell_quote),
+            ('Shell unquote', self.on_shell_unquote),
+            ('systemd unit lint', self.on_lint_systemd_unit),
+            ('Substitute ${VAR}…', self.on_substitute_env),
+            ('Explain crontab', self.on_explain_crontab),
+        ):
+            action = QAction(tr(label), self)
+            action.triggered.connect(handler)
+            linux_menu.addAction(action)
 
         tools_menu.addSeparator()
         jwt_action = QAction(tr('Decode JWT'), self)
@@ -7790,6 +9976,12 @@ class DevopsNotepad(QMainWindow):
         export_tabs_action = QAction(tr('Export all tabs…'), self)
         export_tabs_action.triggered.connect(self.on_export_tabs)
         tools_menu.addAction(export_tabs_action)
+        self._index_tool_actions(tools_menu, "tools")
+        for key, tool_action in self._tool_actions.items():
+            tool_action.triggered.connect(
+                lambda _checked=False, tool_key=key: self._record_tool_run(tool_key)
+            )
+        self._sync_macro_menu_state()
 
         tab_menu = menu_bar.addMenu(tr('Tab'))
         rename_action = QAction(tr('Rename'), self)
@@ -7887,6 +10079,20 @@ class DevopsNotepad(QMainWindow):
             self.theme_group.addAction(action)
             theme_menu.addAction(action)
             self.theme_actions[theme_id] = action
+        scheme_menu = settings_menu.addMenu(tr('Color scheme'))
+        self.scheme_group = QActionGroup(self)
+        self.scheme_group.setExclusive(True)
+        self.scheme_actions = {}
+        for scheme_id, label in COLOR_SCHEMES:
+            action = QAction(tr(label), self)
+            action.setCheckable(True)
+            action.setData(scheme_id)
+            action.triggered.connect(
+                lambda _checked=False, s=scheme_id: self.apply_color_scheme(s)
+            )
+            self.scheme_group.addAction(action)
+            scheme_menu.addAction(action)
+            self.scheme_actions[scheme_id] = action
         language_menu = settings_menu.addMenu(tr('Interface language'))
         self.language_group = QActionGroup(self)
         self.language_group.setExclusive(True)
@@ -8029,7 +10235,7 @@ class DevopsNotepad(QMainWindow):
         return system_prefers_dark()
 
     def current_palette(self):
-        palette = editor_palette(self.dark)
+        palette = editor_palette(self.dark, self.color_scheme)
         if self.accent_color and QColor(self.accent_color).isValid():
             palette["accent"] = self.accent_color
         return palette
@@ -8037,6 +10243,14 @@ class DevopsNotepad(QMainWindow):
     def sync_theme_ui(self):
         for theme_id, action in self.theme_actions.items():
             action.setChecked(theme_id == self.theme)
+        for scheme_id, action in self.scheme_actions.items():
+            action.setChecked(scheme_id == self.color_scheme)
+
+    def apply_color_scheme(self, scheme, save=True):
+        if scheme not in dict(COLOR_SCHEMES):
+            return
+        self.color_scheme = scheme
+        self.apply_theme(self.theme, save=save)
 
     def apply_theme(self, theme, save=True):
         self.theme = theme
@@ -8045,7 +10259,9 @@ class DevopsNotepad(QMainWindow):
         alpha = self.opacity_value / 100.0
         app = QApplication.instance()
         if app is not None:
-            app.setPalette(build_palette(self.dark, self.accent_color))
+            app.setPalette(
+                build_palette(self.dark, self.accent_color, self.color_scheme)
+            )
         self.setStyleSheet(app_stylesheet(palette, alpha, self.compact))
         self.token_formats = build_token_formats(
             "monokai" if self.dark else "friendly"
@@ -8240,6 +10456,18 @@ class DevopsNotepad(QMainWindow):
             )
             self.schedule_save()
 
+    def on_next_issue(self, direction=1):
+        """Jump to the next or previous highlighted lint/report problem."""
+        editor = self.current_editor()
+        if editor is None:
+            return
+        target = editor.goto_marked_issue(forward=direction > 0)
+        if target is None:
+            self.status_left.setText(tr('No highlighted issues'))
+            return
+        line = editor.textCursor().blockNumber() + 1
+        self.status_left.setText(trf('Issue at line {line}', line=line))
+
     # --------------------------------------------------------- tabs
 
     @staticmethod
@@ -8389,7 +10617,9 @@ class DevopsNotepad(QMainWindow):
             "pane": pane if pane in ("left", "right") else "left",
         }
 
-        note["editor"] = CodeEditor(self.editor_font, editor_palette(self.dark))
+        note["editor"] = CodeEditor(
+            self.editor_font, editor_palette(self.dark, self.color_scheme)
+        )
         note["editor"].setPlainText(content or "")
         note["editor"].image_paste_handler = (
             lambda image, n=note: self.add_screenshot_image(n, image)
@@ -10460,7 +12690,7 @@ class DevopsNotepad(QMainWindow):
         """Create the QTextBrowser the first time the preview is enabled."""
         if note.get("preview") is not None:
             return note["preview"]
-        palette = editor_palette(self.dark)
+        palette = editor_palette(self.dark, self.color_scheme)
         preview = QTextBrowser()
         preview.setOpenExternalLinks(True)
         preview.setMinimumWidth(280)
@@ -10936,6 +13166,228 @@ class DevopsNotepad(QMainWindow):
         dialog.exec()
         self._command_dialog = None
 
+    def on_regex_assistant(self):
+        """Open the interactive regex tester prefilled with the current pattern."""
+        editor = self.current_editor()
+        pattern = self.search_input.text() if self.regex_check.isChecked() else ""
+        sample = editor.toPlainText() if editor is not None else self._last_report_text
+        dialog = RegexAssistantDialog(self, pattern=pattern, sample=sample)
+        self._regex_dialog = dialog
+        dialog.exec()
+        self._regex_dialog = None
+
+    # ------------------------------------------------- repeat, reports, macros
+
+    def _record_tool_run(self, key):
+        """Track the last tool for Repeat, history and macro recording."""
+        if key.startswith("__") or key not in self._tool_actions:
+            return
+        self.last_tool = key
+        self.tool_history = [key] + [
+            item for item in self.tool_history if item != key
+        ][:14]
+        if self._recording_macro is not None:
+            self._recording_steps.append(key)
+            self.status_left.setText(
+                trf(
+                    'Recording macro "{name}" ({count} step(s))',
+                    name=self._recording_macro,
+                    count=len(self._recording_steps),
+                )
+            )
+
+    def on_repeat_last_tool(self):
+        key = getattr(self, "last_tool", None)
+        if not key or key not in self._tool_actions:
+            self.status_left.setText(tr('No tool to repeat yet'))
+            return
+        self._tool_actions[key].trigger()
+
+    def populate_last_report_menu(self):
+        self.last_report_menu.clear()
+        copy_action = QAction(tr('Copy last report'), self)
+        copy_action.setEnabled(bool(self._last_report_text))
+        copy_action.triggered.connect(self.on_copy_last_report)
+        self.last_report_menu.addAction(copy_action)
+        insert_action = QAction(tr('Insert last report into active tab'), self)
+        insert_action.setEnabled(bool(self._last_report_text))
+        insert_action.triggered.connect(self.on_insert_last_report)
+        self.last_report_menu.addAction(insert_action)
+
+    def on_copy_last_report(self):
+        if not self._last_report_text:
+            return
+        QApplication.clipboard().setText(self._last_report_text)
+        self.status_left.setText(tr('Report copied to clipboard'))
+
+    def on_insert_last_report(self):
+        if not self._last_report_text:
+            return
+        editor = self.current_editor()
+        if editor is None:
+            return
+        editor.textCursor().insertText(self._last_report_text)
+        editor.setFocus()
+        self.status_left.setText(tr('Report inserted'))
+
+    def populate_macros_menu(self):
+        self.macros_menu.clear()
+        record = QAction(
+            tr('Stop recording')
+            if self._recording_macro is not None
+            else tr('Record macro…'),
+            self,
+        )
+        record.triggered.connect(self.on_toggle_macro_recording)
+        self.macros_menu.addAction(record)
+        manage = QAction(tr('Manage macros…'), self)
+        manage.triggered.connect(self.on_manage_macros)
+        self.macros_menu.addAction(manage)
+        if self.macros:
+            self.macros_menu.addSeparator()
+            for name, steps in sorted(self.macros.items()):
+                action = QAction(
+                    trf('{name} ({count} steps)', name=name, count=len(steps)),
+                    self,
+                )
+                action.triggered.connect(
+                    lambda _checked=False, macro_name=name: self.on_run_macro(
+                        macro_name
+                    )
+                )
+                self.macros_menu.addAction(action)
+
+    def _sync_macro_menu_state(self):
+        if hasattr(self, "macros_menu"):
+            self.populate_macros_menu()
+
+    def on_toggle_macro_recording(self):
+        if self._recording_macro is not None:
+            name = self._recording_macro
+            steps = list(self._recording_steps)
+            self._recording_macro = None
+            self._recording_steps = []
+            if steps:
+                self.macros[name] = steps
+                self.schedule_save()
+                self.status_left.setText(
+                    trf('Macro "{name}" saved', name=name)
+                )
+            else:
+                self.status_left.setText(tr('Macro recording cancelled'))
+            self._sync_macro_menu_state()
+            return
+        name, accepted = QInputDialog.getText(
+            self, tr('Record macro'), tr('Macro name:')
+        )
+        if not accepted or not name.strip():
+            return
+        self._recording_macro = name.strip()[:40]
+        self._recording_steps = []
+        self.status_left.setText(
+            trf('Recording macro "{name}"…', name=self._recording_macro)
+        )
+        self._sync_macro_menu_state()
+
+    def on_run_macro(self, name):
+        steps = self.macros.get(name, [])
+        if not steps:
+            self.status_left.setText(tr('Macro is empty'))
+            return
+        for key in steps:
+            action = self._tool_actions.get(key)
+            if action is not None:
+                action.trigger()
+        self.status_left.setText(trf('Macro "{name}" finished', name=name))
+
+    def on_manage_macros(self):
+        if not self.macros:
+            QMessageBox.information(
+                self, tr('Manage macros'), tr('No saved macros yet')
+            )
+            return
+        names = sorted(self.macros)
+        name, accepted = QInputDialog.getItem(
+            self, tr('Manage macros'), tr('Delete which macro?'), names, 0, False
+        )
+        if not accepted or name not in self.macros:
+            return
+        del self.macros[name]
+        self.schedule_save()
+        self.status_left.setText(trf('Macro "{name}" deleted', name=name))
+
+    def _index_tool_actions(self, menu, prefix):
+        """Assign stable IDs to Tools menu actions for favourites."""
+        for index, action in enumerate(menu.actions()):
+            if action.isSeparator() or action.menu() is self.favorites_menu:
+                continue
+            if action in (
+                getattr(self, "last_report_menu", None),
+                getattr(self, "macros_menu", None),
+            ):
+                continue
+            key = f"{prefix}/{index}"
+            if action.menu() is not None:
+                self._index_tool_actions(action.menu(), key)
+            elif not action.objectName() and not action.objectName().startswith("__"):
+                action.setObjectName(key)
+                self._tool_actions[key] = action
+
+    def populate_favorites_menu(self):
+        """Rebuild the pinned tools submenu from saved IDs."""
+        self.favorites_menu.clear()
+        found = False
+        for key in self.favorite_tools:
+            action = self._tool_actions.get(key)
+            if action is not None:
+                self.favorites_menu.addAction(action)
+                found = True
+        if not found:
+            placeholder = QAction(tr('No pinned tools'), self)
+            placeholder.setEnabled(False)
+            self.favorites_menu.addAction(placeholder)
+        self.favorites_menu.addSeparator()
+        manage = QAction(tr('Pin tools…'), self)
+        manage.triggered.connect(self.on_manage_favorites)
+        self.favorites_menu.addAction(manage)
+
+    def on_manage_favorites(self):
+        """Let the user pin or unpin any command under Tools."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr('Pin tools'))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel(tr('Choose the tools to show in Favorites:')))
+        listing = QListWidget()
+        keys = list(self._tool_actions)
+        for key in keys:
+            action = self._tool_actions[key]
+            item = QListWidgetItem(action.text().replace("&", ""))
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            checked = (
+                Qt.CheckState.Checked if key in self.favorite_tools
+                else Qt.CheckState.Unchecked
+            )
+            item.setCheckState(checked)
+            item.setData(Qt.ItemDataRole.UserRole, key)
+            listing.addItem(item)
+        layout.addWidget(listing, 1)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.favorite_tools = [
+            listing.item(index).data(Qt.ItemDataRole.UserRole)
+            for index in range(listing.count())
+            if listing.item(index).checkState() == Qt.CheckState.Checked
+        ]
+        self.schedule_save()
+        self.status_left.setText(tr('Favorites updated'))
+
     def on_insert_uuid(self):
         editor = self.current_editor()
         if editor is None:
@@ -11114,6 +13566,7 @@ class DevopsNotepad(QMainWindow):
 
     def show_report(self, title, text):
         """Open a tool result in a new tab."""
+        self._last_report_text = text
         self.add_tab(title=title, content=text, language="", color=None)
         self.status_left.setText(tr('Result opened in a new tab'))
 
@@ -11236,7 +13689,18 @@ class DevopsNotepad(QMainWindow):
             collapse_blank_lines, tr('Collapse blank lines')
         )
 
-    def prompt_separator(self, title, default):
+    def remembered(self, key, default):
+        """Return a remembered dialog parameter or the given default."""
+        value = self.tool_params.get(key, default)
+        return default if value is None else value
+
+    def remember(self, key, value):
+        self.tool_params[key] = value
+        self.schedule_save()
+
+    def prompt_separator(self, title, default, memory_key=None):
+        if memory_key:
+            default = self.remembered(memory_key, default)
         value, accepted = QInputDialog.getText(
             self,
             title,
@@ -11245,11 +13709,13 @@ class DevopsNotepad(QMainWindow):
         )
         if not accepted:
             return None
+        if memory_key:
+            self.remember(memory_key, value)
         return value
 
     def on_join_lines(self):
         title = tr('Join lines')
-        separator = self.prompt_separator(title, ",")
+        separator = self.prompt_separator(title, ",", "join_lines")
         if separator is None:
             return
         self.run_text_tool(
@@ -11258,7 +13724,7 @@ class DevopsNotepad(QMainWindow):
 
     def on_split_lines(self):
         title = tr('Split lines')
-        separator = self.prompt_separator(title, ",")
+        separator = self.prompt_separator(title, ",", "split_lines")
         if separator is None or not separator:
             return
         self.run_text_tool(
@@ -11267,6 +13733,95 @@ class DevopsNotepad(QMainWindow):
 
     def on_quote_lines(self):
         self.run_text_tool(quote_lines, tr('Quote lines'))
+
+    def prompt_options(self, title, specs, memory_key=None):
+        """Ask for several simple dialog values; return None when cancelled.
+
+        When memory_key is given, values are remembered between invocations.
+        """
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QGridLayout(dialog)
+        widgets = []
+        saved = (
+            self.tool_params.get(memory_key)
+            if memory_key and isinstance(self.tool_params.get(memory_key), dict)
+            else {}
+        )
+        for row, spec in enumerate(specs):
+            label, kind, default = spec[:3]
+            if memory_key and str(row) in saved:
+                default = saved[str(row)]
+            if kind == "int":
+                widget = QSpinBox()
+                widget.setRange(spec[3], spec[4])
+                widget.setValue(int(default))
+            elif kind == "check":
+                widget = QCheckBox()
+                widget.setChecked(bool(default))
+            elif kind == "multiline":
+                widget = QPlainTextEdit(str(default))
+                widget.setMinimumHeight(80)
+            else:
+                widget = QLineEdit(str(default))
+            layout.addWidget(QLabel(label), row, 0)
+            layout.addWidget(widget, row, 1)
+            widgets.append(widget)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setDefault(True)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons, len(specs), 0, 1, 2)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        values = [
+            widget.value() if isinstance(widget, QSpinBox)
+            else widget.isChecked() if isinstance(widget, QCheckBox)
+            else widget.toPlainText() if isinstance(widget, QPlainTextEdit)
+            else widget.text()
+            for widget in widgets
+        ]
+        if memory_key:
+            self.remember(
+                memory_key,
+                {str(index): value for index, value in enumerate(values)},
+            )
+        return values
+
+    def on_sort_lines_by_field(self):
+        title = tr('Sort lines by field…')
+        options = self.prompt_options(
+            title,
+            [
+                (tr('Delimiter:'), "text", ","),
+                (tr('Field index (0-based):'), "int", 0, -50, 50),
+                (tr('Descending'), "check", False),
+            ],
+            memory_key="sort_lines_by_field",
+        )
+        if options is None:
+            return
+        delimiter, field, descending = options
+        self.run_text_tool(
+            lambda text: sort_lines_by_field(
+                text, delimiter=delimiter, field=field, reverse=descending
+            ),
+            title,
+        )
+
+    def on_wrap_lines(self):
+        title = tr('Wrap lines…')
+        options = self.prompt_options(
+            title, [(tr('Width:'), "int", 80, 20, 500)],
+            memory_key="wrap_lines",
+        )
+        if options is None:
+            return
+        width = options[0]
+        self.run_text_tool(lambda text: wrap_lines(text, width), title)
 
     def on_hex_encode(self):
         self.apply_text_tool(hex_encode, "Hex")
@@ -11343,6 +13898,46 @@ class DevopsNotepad(QMainWindow):
 
     def on_json_to_query(self):
         self.apply_text_tool(json_to_query, tr('JSON → query string'))
+
+    def on_json_to_csv(self):
+        title = tr('JSON → CSV')
+        options = self.prompt_options(
+            title, [(tr('Delimiter:'), "text", ",")]
+        )
+        if options is None:
+            return
+        delimiter = options[0] or ","
+        self.apply_text_tool(
+            lambda text: json_to_csv(text, delimiter), title
+        )
+
+    def on_csv_to_sql(self):
+        title = tr('CSV → SQL…')
+        options = self.prompt_options(
+            title,
+            [
+                (tr('Table name:'), "text", "rows"),
+                (tr('Delimiter:'), "text", ","),
+            ],
+            memory_key="csv_to_sql",
+        )
+        if options is None:
+            return
+        table, delimiter = options
+        self.apply_text_tool(
+            lambda text: csv_to_sql(text, table=table, delimiter=delimiter),
+            title,
+        )
+
+    def on_yaml_to_dotenv(self):
+        if not self.require_yaml(tr('YAML → .env')):
+            return
+        self.apply_text_tool(yaml_to_dotenv, tr('YAML → .env'))
+
+    def on_dotenv_to_yaml(self):
+        if not self.require_yaml(tr('.env → YAML')):
+            return
+        self.apply_text_tool(dotenv_to_yaml, tr('.env → YAML'))
 
     def on_validate_json(self):
         editor, cursor, text = self.selected_or_all_text()
@@ -11633,6 +14228,229 @@ class DevopsNotepad(QMainWindow):
             return
         self.show_report(tr('E-mail addresses'), "\n".join(values))
 
+    def show_extracted_report(self, title, producer, empty_message):
+        """Show unique extracted values in a report tab."""
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        values = producer(text)
+        if not values:
+            self.status_left.setText(empty_message)
+            return
+        self.show_report(title, "\n".join(values))
+
+    def on_extract_paths(self):
+        self.show_extracted_report(
+            tr('File paths'), extract_paths, tr('No file paths found')
+        )
+
+    def on_extract_image_refs(self):
+        self.show_extracted_report(
+            tr('Container images'), extract_image_refs,
+            tr('No container images found'),
+        )
+
+    def on_validate_k8s_names(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(
+            tr('Validate Kubernetes names'), validate_k8s_names_report, text
+        )
+
+    def on_lint_ci_yaml(self):
+        if not self.require_yaml(tr('CI YAML lint')):
+            return
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        self.report_tool(tr('CI YAML lint'), lint_ci_yaml, text)
+
+    def on_dotenv_to_k8s_secret(self):
+        title = tr('.env → Kubernetes Secret…')
+        options = self.prompt_options(
+            title, [(tr('Secret name:'), "text", "app-secret")],
+            memory_key="k8s_secret_name",
+        )
+        if options is None:
+            return
+        name = options[0].strip()
+        self.apply_text_tool(
+            lambda text: dotenv_to_k8s_secret(text, name=name), title
+        )
+
+    def on_k8s_secret_to_dotenv(self):
+        self.apply_text_tool(
+            k8s_secret_to_dotenv, tr('Kubernetes Secret → .env')
+        )
+
+    def on_mask_logs(self):
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        if mask_logs(text) == text:
+            self.status_left.setText(tr('Nothing to mask'))
+            return
+        self.run_text_tool(mask_logs, tr('Mask logs'))
+        self.status_left.setText(tr('Sensitive values masked'))
+
+    # --------------------------------------- JSON, logs and config tools
+
+    def on_json_path_extract(self):
+        title = tr('JSON path extract…')
+        path = self.prompt_value(title, tr('JSON path (e.g. $.items[*].name):'))
+        if path is None:
+            return
+        if not path.startswith("$"):
+            path = "$." + path.lstrip(".")
+        self.report_tool(title, lambda text: json_path_extract(text, path))
+
+    def on_json_flatten(self):
+        title = tr('JSON flatten…')
+        options = self.prompt_options(
+            title, [(tr('Separator:'), "text", ".")],
+            memory_key="json_flatten",
+        )
+        if options is None:
+            return
+        self.apply_text_tool(
+            lambda text: flatten_json(text, options[0]), title
+        )
+
+    def on_json_unflatten(self):
+        title = tr('JSON unflatten…')
+        options = self.prompt_options(
+            title, [(tr('Separator:'), "text", ".")],
+            memory_key="json_unflatten",
+        )
+        if options is None:
+            return
+        self.apply_text_tool(
+            lambda text: unflatten_json(text, options[0]), title
+        )
+
+    def on_json_to_typescript(self):
+        title = tr('JSON → TypeScript…')
+        options = self.prompt_options(
+            title, [(tr('Type name:'), "text", "Root")],
+            memory_key="json_typescript",
+        )
+        if options is None:
+            return
+        name = options[0].strip() or "Root"
+        self.report_tool(
+            title, lambda text: json_to_typescript(text, name)
+        )
+
+    def on_json_to_go_struct(self):
+        title = tr('JSON → Go struct…')
+        options = self.prompt_options(
+            title, [(tr('Type name:'), "text", "Root")],
+            memory_key="json_go",
+        )
+        if options is None:
+            return
+        name = options[0].strip() or "Root"
+        self.report_tool(title, lambda text: json_to_go_struct(text, name))
+
+    def on_json_to_schema(self):
+        title = tr('JSON → JSON Schema…')
+        options = self.prompt_options(
+            title, [(tr('Schema title:'), "text", "")],
+            memory_key="json_schema",
+        )
+        if options is None:
+            return
+        schema_title = options[0].strip() or None
+        self.report_tool(
+            title, lambda text: json_to_schema(text, schema_title)
+        )
+
+    def on_json_deep_diff(self):
+        other = QApplication.clipboard().text()
+        if not other.strip():
+            self.status_left.setText(tr('Clipboard is empty'))
+            return
+        self.report_tool(
+            tr('JSON diff with clipboard'),
+            lambda text: json_deep_diff(text, other),
+        )
+
+    def on_check_hosts_file(self):
+        self.report_tool(tr('Check /etc/hosts'), check_hosts_file)
+
+    def on_parse_http_response(self):
+        self.report_tool(tr('Parse HTTP response'), parse_http_response)
+
+    def on_access_log_to_csv(self):
+        self.report_tool(tr('Access log → CSV'), access_log_to_csv)
+
+    def on_parse_user_agent(self):
+        self.report_tool(tr('Parse User-Agent'), parse_user_agent)
+
+    def on_shell_quote(self):
+        self.run_text_tool(shell_quote, tr('Shell quote'))
+
+    def on_shell_unquote(self):
+        self.run_text_tool(shell_unquote, tr('Shell unquote'))
+
+    def on_lint_systemd_unit(self):
+        self.report_tool(tr('systemd unit lint'), lint_systemd_unit)
+
+    def on_substitute_env(self):
+        title = tr('Substitute ${VAR}…')
+        initial = "\n".join(
+            f"{key}={value}"
+            for key, value in sorted(self.tool_params.get("env_values", {}).items())
+        ) if isinstance(self.tool_params.get("env_values"), dict) else ""
+        options = self.prompt_options(
+            title, [(tr('KEY=VALUE lines:'), "multiline", initial)],
+            memory_key="substitute_env",
+        )
+        if options is None:
+            return
+        env_text = options[0]
+        values = {}
+        for line in env_text.splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip()
+        self.remember("env_values", values)
+        editor, _cursor, text = self.selected_or_all_text()
+        if editor is None:
+            return
+        result, unresolved = substitute_env(text, env_text)
+        if result != text:
+            self.run_text_tool(lambda _: result, title)
+        if unresolved:
+            self.status_left.setText(
+                trf('Unresolved variables: {names}', names=", ".join(unresolved))
+            )
+        else:
+            self.status_left.setText(tr('Variables substituted'))
+
+    def on_explain_crontab(self):
+        self.report_tool(tr('Explain crontab'), explain_crontab)
+
+    def on_authorized_keys_audit(self):
+        self.report_tool(
+            tr('SSH authorized_keys audit'), audit_authorized_keys
+        )
+
+    def on_check_pem_expiry(self):
+        title = tr('Check PEM certificate expiry')
+        if not HAS_CRYPTOGRAPHY:
+            QMessageBox.information(
+                self,
+                title,
+                tr('The cryptography package is not installed.'),
+            )
+            return
+        self.report_tool(title, check_pem_expiry)
+
+    def on_high_entropy_scan(self):
+        self.report_tool(tr('High-entropy scan'), high_entropy_scan)
+
     # ---------------------------------------------------- network tools
 
     def on_ip_calculator(self):
@@ -11789,49 +14607,295 @@ class DevopsNotepad(QMainWindow):
 
     # --------------------------------------------------- generate tools
 
-    def on_random_password(self):
-        length, accepted = QInputDialog.getInt(
-            self,
-            tr('Random password'),
-            tr('Password length:'),
-            20,
-            8,
-            128,
-            1,
+    def finish_generated_value(self, value, insert=None,
+                               message_insert=None, message_copy=None):
+        """Copy a generated value and optionally insert it into the active tab."""
+        if insert is None:
+            insert = self.insert_generated
+        QApplication.clipboard().setText(value)
+        editor = self.current_editor()
+        if insert and editor is not None:
+            editor.insertPlainText(value)
+            editor.setFocus()
+            self.status_left.setText(
+                message_insert or tr('Result inserted into the active tab')
+            )
+        else:
+            self.status_left.setText(
+                message_copy or tr('Result copied to the clipboard')
+            )
+
+    def prompt_generated_number(
+        self, title, label, default, minimum, maximum, memory_key=None
+    ):
+        """Ask for a numeric generator setting plus the Insert checkbox."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        layout = QVBoxLayout(dialog)
+        row = QHBoxLayout()
+        spin = QSpinBox()
+        spin.setRange(minimum, maximum)
+        spin.setValue(
+            int(self.remembered(memory_key, default))
+            if memory_key else default
         )
-        if not accepted:
+        row.addWidget(QLabel(label))
+        row.addWidget(spin, 1)
+        layout.addLayout(row)
+        insert_box = QCheckBox(tr('Insert into active tab'))
+        insert_box.setChecked(self.insert_generated)
+        layout.addWidget(insert_box)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None, False
+        self.insert_generated = insert_box.isChecked()
+        if memory_key:
+            self.remember(memory_key, spin.value())
+        self.schedule_save()
+        return spin.value(), self.insert_generated
+
+    def on_random_password(self):
+        saved = self.password_settings
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr('Random password'))
+        layout = QVBoxLayout(dialog)
+
+        form = QGridLayout()
+        mode_combo = QComboBox()
+        mode_combo.addItem(tr('Characters'), "chars")
+        mode_combo.addItem(tr('Passphrase'), "passphrase")
+        saved_mode = saved.get("mode", "chars")
+        mode_index = mode_combo.findData(saved_mode)
+        if mode_index >= 0:
+            mode_combo.setCurrentIndex(mode_index)
+        form.addWidget(QLabel(tr('Mode:')), 0, 0)
+        form.addWidget(mode_combo, 0, 1)
+
+        length_spin = QSpinBox()
+        length_spin.setRange(4, 256)
+        length_spin.setValue(int(saved.get("length", 20)))
+        form.addWidget(QLabel(tr('Password length:')), 1, 0)
+        form.addWidget(length_spin, 1, 1)
+
+        letters_box = QCheckBox(tr('Letters (a-z, A-Z)'))
+        letters_box.setChecked(bool(saved.get("letters", True)))
+        digits_box = QCheckBox(tr('Digits (0-9)'))
+        digits_box.setChecked(bool(saved.get("digits", True)))
+        symbols_box = QCheckBox(tr('Special characters'))
+        symbols_box.setChecked(bool(saved.get("symbols", True)))
+        ambiguous_box = QCheckBox(tr('Avoid ambiguous (0/O, 1/l/I)'))
+        ambiguous_box.setChecked(bool(saved.get("ambiguous", False)))
+        form.addWidget(letters_box, 2, 0, 1, 2)
+        form.addWidget(digits_box, 3, 0, 1, 2)
+        form.addWidget(symbols_box, 4, 0, 1, 2)
+        form.addWidget(ambiguous_box, 5, 0, 1, 2)
+
+        form.addWidget(QLabel(tr('Exclude characters:')), 6, 0)
+        exclude_edit = QLineEdit(str(saved.get("exclude", "")))
+        form.addWidget(exclude_edit, 6, 1)
+
+        words_spin = QSpinBox()
+        words_spin.setRange(2, 16)
+        words_spin.setValue(int(saved.get("words", 5)))
+        form.addWidget(QLabel(tr('Word count:')), 7, 0)
+        form.addWidget(words_spin, 7, 1)
+
+        form.addWidget(QLabel(tr('Word separator:')), 8, 0)
+        sep_edit = QLineEdit(str(saved.get("separator", "-")))
+        form.addWidget(sep_edit, 8, 1)
+
+        capitalize_box = QCheckBox(tr('Capitalize words'))
+        capitalize_box.setChecked(bool(saved.get("capitalize", False)))
+        add_digit_box = QCheckBox(tr('Add a digit'))
+        add_digit_box.setChecked(bool(saved.get("add_digit", False)))
+        form.addWidget(capitalize_box, 9, 0)
+        form.addWidget(add_digit_box, 9, 1)
+
+        count_spin = QSpinBox()
+        count_spin.setRange(1, 20)
+        count_spin.setValue(int(saved.get("count", 1)))
+        form.addWidget(QLabel(tr('Count:')), 10, 0)
+        form.addWidget(count_spin, 10, 1)
+        layout.addLayout(form)
+
+        preview_row = QHBoxLayout()
+        preview_row.addWidget(QLabel(tr('Preview:')), 0)
+        preview = QPlainTextEdit()
+        preview.setReadOnly(True)
+        preview.setFont(self.editor_font)
+        preview.setFixedHeight(56)
+        preview_row.addWidget(preview, 1)
+        regen_button = QToolButton()
+        regen_button.setText("↻")
+        regen_button.setToolTip(tr('Generate another password'))
+        regen_button.setAutoRaise(True)
+        preview_row.addWidget(regen_button)
+        layout.addLayout(preview_row)
+
+        strength_label = QLabel("")
+        layout.addWidget(strength_label)
+        insert_box = QCheckBox(tr('Insert into active tab'))
+        insert_box.setChecked(self.insert_generated)
+        layout.addWidget(insert_box)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        ok_button.setDefault(True)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        char_widgets = (
+            length_spin, letters_box, digits_box, symbols_box,
+            ambiguous_box, exclude_edit,
+        )
+        phrase_widgets = (
+            words_spin, sep_edit, capitalize_box, add_digit_box,
+        )
+
+        def generate_one():
+            if mode_combo.currentData() == "passphrase":
+                words = words_spin.value()
+                value = random_passphrase(
+                    words=words,
+                    separator=sep_edit.text() or "-",
+                    capitalize=capitalize_box.isChecked(),
+                    digits=add_digit_box.isChecked(),
+                )
+                bits = password_entropy_bits(words, len(passphrase_wordlist()))
+                if add_digit_box.isChecked():
+                    bits += 3
+                return value, bits
+            pools = password_alphabet(
+                letters=letters_box.isChecked(),
+                digits=digits_box.isChecked(),
+                symbols=symbols_box.isChecked(),
+                exclude=exclude_edit.text(),
+                ambiguous=ambiguous_box.isChecked(),
+            )
+            if not pools:
+                raise ValueError("no character set")
+            value = random_password(
+                length_spin.value(),
+                letters=letters_box.isChecked(),
+                digits=digits_box.isChecked(),
+                symbols=symbols_box.isChecked(),
+                exclude=exclude_edit.text(),
+                ambiguous=ambiguous_box.isChecked(),
+            )
+            bits = password_entropy_bits(
+                len(value), sum(len(pool) for pool in pools)
+            )
+            return value, bits
+
+        def refresh_mode():
+            chars = mode_combo.currentData() == "chars"
+            for widget in char_widgets:
+                widget.setEnabled(chars)
+            for widget in phrase_widgets:
+                widget.setEnabled(not chars)
+            refresh_preview()
+
+        def refresh_preview():
+            try:
+                values = [generate_one() for _ in range(count_spin.value())]
+            except ValueError:
+                preview.clear()
+                strength_label.setText("")
+                ok_button.setEnabled(False)
+                return
+            ok_button.setEnabled(True)
+            preview.setPlainText("\n".join(item[0] for item in values))
+            bits = values[0][1]
+            strength_label.setText(
+                trf(
+                    'Strength: ~{bits} bits ({level})',
+                    bits=bits,
+                    level=tr(password_strength(bits)),
+                )
+            )
+
+        mode_combo.currentIndexChanged.connect(refresh_mode)
+        for widget in (
+            length_spin, letters_box, digits_box, symbols_box,
+            ambiguous_box, exclude_edit, words_spin, sep_edit,
+            capitalize_box, add_digit_box, count_spin,
+        ):
+            signal = (
+                widget.toggled if isinstance(widget, QCheckBox)
+                else widget.valueChanged if isinstance(widget, QSpinBox)
+                else widget.textChanged
+            )
+            signal.connect(refresh_preview)
+        regen_button.clicked.connect(refresh_preview)
+        refresh_mode()
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        QApplication.clipboard().setText(random_password(length))
-        self.status_left.setText(tr('Password copied to the clipboard'))
+        value = preview.toPlainText()
+        if not value:
+            return
+        self.password_settings = {
+            "mode": mode_combo.currentData(),
+            "length": length_spin.value(),
+            "letters": letters_box.isChecked(),
+            "digits": digits_box.isChecked(),
+            "symbols": symbols_box.isChecked(),
+            "ambiguous": ambiguous_box.isChecked(),
+            "exclude": exclude_edit.text(),
+            "words": words_spin.value(),
+            "separator": sep_edit.text(),
+            "capitalize": capitalize_box.isChecked(),
+            "add_digit": add_digit_box.isChecked(),
+            "count": count_spin.value(),
+        }
+        self.insert_generated = insert_box.isChecked()
+        self.finish_generated_value(
+            value,
+            insert=self.insert_generated,
+            message_insert=tr('Password inserted into the active tab'),
+            message_copy=tr('Password copied to the clipboard'),
+        )
+        self.schedule_save()
 
     def on_random_token(self, kind):
         title = (
             tr('Random hex token') if kind == "hex"
             else tr('Random Base64 token')
         )
-        size, accepted = QInputDialog.getInt(
-            self,
-            title,
-            tr('Number of bytes:'),
-            32,
-            1,
-            1024,
-            1,
+        result = self.prompt_generated_number(
+            title, tr('Number of bytes:'), 32, 1, 1024,
+            memory_key=f"generator_token_{kind}",
         )
-        if not accepted:
+        if result[0] is None:
             return
+        size, insert = result
         token = (
             random_hex_token(size) if kind == "hex"
             else random_base64_token(size)
         )
-        QApplication.clipboard().setText(token)
-        self.status_left.setText(tr('Token copied to the clipboard'))
+        self.finish_generated_value(
+            token,
+            insert=insert,
+            message_insert=tr('Token inserted into the active tab'),
+            message_copy=tr('Token copied to the clipboard'),
+        )
 
     def on_random_port(self):
         value = random_port()
-        QApplication.clipboard().setText(str(value))
-        self.status_left.setText(
-            trf('Port {port} copied to the clipboard', port=value)
+        self.finish_generated_value(
+            str(value),
+            message_insert=trf('Port {port} inserted into the active tab', port=value),
+            message_copy=trf('Port {port} copied to the clipboard', port=value),
         )
 
     # ------------------------------------------------------ hash tools

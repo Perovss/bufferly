@@ -50,6 +50,16 @@ clearing screenshots.
 snapshot of the current session is created automatically before a restore, so a
 mistaken restore can be undone.
 
+## Automatic backups
+
+In addition to manual snapshots, Bufferly periodically copies `notes.json` into
+`backups/` as `notes-YYYYMMDD-HHMMSS.json` (owner-only, mode `0600`). Automatic
+backups are deduplicated by SHA-256 so no new file is written when the state has
+not changed. **Settings → Backups…** lets you enable or disable them, set the
+interval (1–1440 minutes, default 10) and the retention period (1–3650 days,
+default 30); backups older than the retention period are pruned automatically.
+The dialog also has **Back up now** and **Open folder** buttons.
+
 ## Crash recovery
 
 If `notes.json` is corrupted, it is renamed to

@@ -26,6 +26,9 @@ has its own reference: [tools.md](tools.md).
 | `Ctrl+F` | open the search and replace panel |
 | `Ctrl+H` | open the panel focused on the replace field |
 | `F3` / `Shift+F3` | find next / previous |
+| `F8` / `Shift+F8` | next / previous highlighted issue |
+| `Ctrl+Shift+G` | regex assistant |
+| `Ctrl+Shift+R` | repeat last tool |
 | `Ctrl+Alt+C` | copy the current screenshot to the clipboard |
 | `Ctrl+PageUp` / `Ctrl+PageDown` | previous / next tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | next / previous tab |
@@ -53,8 +56,10 @@ Double-clicking a tab name also focuses the rename field. The middle mouse
 button closes a tab. Right-clicking a tab opens a menu: rename, color, move to
 the other pane, close.
 
-Theme, font family and size, accent color, compact mode and background opacity
-are configured in **Settings** and remembered on exit.
+Theme (system, light, dark), color scheme (**Slate**, **Nord**, **Aurora**,
+**Sand**), font family and size, accent color, compact mode and background
+opacity are configured in **Settings** and remembered on exit. The accent color
+overrides the scheme's accent when set.
 
 ## Search and replace
 
@@ -71,6 +76,12 @@ the current one more brightly. **Replace** changes the current match and jumps
 to the next; **Replace all** changes every match, including in the other pane.
 The list and counter update automatically while typing and after edits. The
 results pane can be resized with the splitter.
+
+For building and debugging regular expressions, open **Tools → Regex
+assistant…** (`Ctrl+Shift+G`). It tests a pattern against the active tab or
+pasted text with live match highlighting, group tables, token explanations,
+templates and a replacement preview, and can send the pattern to the search
+panel (**Use in search**).
 
 ## Screenshots and split screen
 
